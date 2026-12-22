@@ -7,8 +7,8 @@ const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
 const { exec, spawn } = require('child_process');
+const { Worker } = require('worker_threads');
 const { Atem, Enums, Util } = require('atem-connection');
-const { PNG } = require('pngjs');
 
 const PORT = 5155;
 const ROOT = __dirname;
@@ -93,25 +93,58 @@ function clipsReady() {
 const job = { state: 'idle', done: 0, total: 0, error: '', at: 0, secs: 0, attempt: 0, clip: 1 };
 let pending = null; // {total, parts:[intro, pad, outro], w, h}
 
+// The switcher takes one frame at a time and needs over a second for each, so the next frames are prepared
+// meanwhile in the background. Two workers keep up easily and leave the CPU free for OBS etc.
+const WORKERS = 2;
+const AHEAD = 8; // frames kept ready
+
+function encoder(w, h) {
+  const waiting = new Map(); // id -> {ok, no}
+  let failed = null;
+  const fail = (e) => { failed = failed || e; for (const j of waiting.values()) j.no(failed); waiting.clear(); };
+  const pool = Array.from({ length: WORKERS }, () => {
+    const wk = new Worker(path.join(ROOT, 'encode-worker.js'));
+    wk.on('message', (m) => {
+      const j = waiting.get(m.id);
+      if (!j) return;
+      waiting.delete(m.id);
+      if (m.error) j.no(new Error(m.error));
+      else j.ok({ encodedData: Buffer.from(m.data.buffer, m.data.byteOffset, m.data.byteLength), rawDataLength: m.rawDataLength, isRleEncoded: true, hash: m.hash });
+    });
+    wk.on('error', fail);
+    return wk;
+  });
+  return {
+    encode(id, file) {
+      const p = new Promise((ok, no) => {
+        if (failed) return no(failed);
+        waiting.set(id, { ok, no });
+        pool[id % pool.length].postMessage({ id, file, w, h });
+      });
+      p.catch(() => {}); // reported when the frame is taken, not before
+      return p;
+    },
+    close() { fail(new Error('upload stopped')); for (const wk of pool) wk.terminate(); },
+  };
+}
+
 async function* clipFrames(n, w, h) {
-  for (let i = 0; i < n; i++) {
-    const buf = await fsp.readFile(path.join(DIR.cache, `c0_${i}.png`));
-    const png = PNG.sync.read(buf);
-    if (png.width !== w || png.height !== h) throw new Error(`frame size ${png.width}x${png.height} ≠ ${w}x${h}`);
-    const d = png.data;
-    // pre-multiply fill by key so the DSK can run in Pre Multiplied mode
-    for (let p = 0; p < d.length; p += 4) {
-      const a = d[p + 3];
-      if (a === 255) continue;
-      if (a === 0) { d[p] = d[p + 1] = d[p + 2] = 0; continue; }
-      d[p] = (d[p] * a + 127) / 255 | 0;
-      d[p + 1] = (d[p + 1] * a + 127) / 255 | 0;
-      d[p + 2] = (d[p + 2] * a + 127) / 255 | 0;
+  const enc = encoder(w, h);
+  const ready = [];
+  let next = 0, prep = 0, asked = Date.now();
+  const t0 = asked;
+  try {
+    for (let i = 0; i < n; i++) {
+      while (next < n && next < i + AHEAD) { ready.push(enc.encode(next, path.join(DIR.cache, `c0_${next}.png`))); next++; }
+      const frame = await ready.shift();
+      prep += Date.now() - asked;
+      job.done = i + 1;
+      if (i % 10 === 0 || i === n - 1) log(`  clip 1: frame ${i + 1}/${n}`);
+      yield frame;
+      asked = Date.now(); // the switcher has taken that frame
     }
-    job.done = i + 1;
-    if (i % 10 === 0 || i === n - 1) log(`  clip 1: frame ${i + 1}/${n}`);
-    yield d;
-  }
+    log(`  waited ${(prep / 1000).toFixed(1)}s for frames, ${((Date.now() - t0 - prep) / 1000).toFixed(1)}s for the switcher`);
+  } finally { enc.close(); }
 }
 
 // The whole lower third goes in Clip 1 only (Clip 2 does not accept uploads on this switcher in UHD):
