@@ -8,6 +8,7 @@ const fsp = fs.promises;
 const path = require('path');
 const { exec, spawn } = require('child_process');
 const { Worker } = require('worker_threads');
+require('./atem-retry-fix'); // uploads while ATEM Software Control is open
 const { Atem, Enums, Util } = require('atem-connection');
 
 const { version: VERSION } = require('./package.json'); // the only place the version is written
@@ -33,7 +34,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /* ------------------------------------------------------------------ ATEM */
 let atem = null;
 const conn = { state: 'disconnected', error: '' };
-const xfer = { at: 0, resends: 0, errors: {} }; // at = when the switcher last took a frame
+const xfer = { at: 0, busyAt: 0, resends: 0, errors: {} }; // at = when the switcher last took a frame, busyAt = last said "retry"
 
 async function connect(ip) {
   if (atem) {
@@ -52,7 +53,7 @@ async function connect(ip) {
   a.on('error', (e) => { if (atem === a) conn.error = String(e && e.message || e); });
   // kept for the upload log: tells a network problem from a switcher problem
   a.on('debug', (m) => { if (/^(Retransmit|Resending|Packet timed out)/.test(m)) xfer.resends++; });
-  a.on('receivedCommands', (cs) => { for (const c of cs) if (c.constructor.name === 'DataTransferErrorCommand') { const k = c.properties.errorCode; xfer.errors[k] = (xfer.errors[k] || 0) + 1; } });
+  a.on('receivedCommands', (cs) => { for (const c of cs) if (c.constructor.name === 'DataTransferErrorCommand') { const k = c.properties.errorCode; xfer.errors[k] = (xfer.errors[k] || 0) + 1; if (k === 1) xfer.busyAt = Date.now(); } });
   a.connect(ip).catch((e) => { if (atem === a) { conn.state = 'error'; conn.error = String(e && e.message || e); } });
 }
 
@@ -153,20 +154,21 @@ async function* clipFrames(n, w, h) {
 }
 
 const UPLOAD_TRIES = 5;
-const xferNote = () => `resends ${xfer.resends}, switcher errors ${JSON.stringify(xfer.errors)}`;
+const xferNote = () => `resends ${xfer.resends}, switcher errors ${JSON.stringify(xfer.errors)}`; // error 1 = busy, retry
 
 // uploadClip() can wait forever when the switcher stops answering, so watch the frames as well:
 // a frame normally takes 1-2 seconds
 async function sendClip(total, w, h, tag) {
   const start = xfer.at = Date.now();
-  xfer.resends = 0; xfer.errors = {};
+  xfer.resends = 0; xfer.errors = {}; xfer.busyAt = 0;
   const sending = atem.uploadClip(0, clipFrames(total, w, h), tag);
   sending.catch(() => {}); // may still fail later, once the connection is replaced
   let timer;
   const stuck = new Promise((_, no) => {
     timer = setInterval(() => {
       const quiet = Date.now() - xfer.at;
-      if (quiet > (xfer.at === start ? 40000 : 12000)) no(new Error(`المكسر وقف عن الرد ${Math.round(quiet / 1000)} ثانية`));
+      const busy = Date.now() - xfer.busyAt < 3000; // serving another program: be more patient
+      if (quiet > (busy ? 90000 : xfer.at === start ? 40000 : 12000)) no(new Error(`المكسر وقف عن الرد ${Math.round(quiet / 1000)} ثانية`));
     }, 1000);
   });
   try { await Promise.race([sending, stuck]); } finally { clearInterval(timer); }
