@@ -67,6 +67,46 @@ canvas#pv{width:100%;height:100%;display:block}
     </div>
   </div>
   <div class="tl" id="tl" aria-label="التايم لاين"><div id="rows"></div><div class="head" id="head"></div></div>
+  <style>
+  .timer{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:14px 16px;display:grid;gap:12px;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);align-items:center}
+  .timer[hidden]{display:none}
+  .t-lab{font-size:15px;color:var(--mute);font-weight:700}
+  .t-num{font:700 76px/1.05 "Segoe UI",system-ui,sans-serif;font-variant-numeric:tabular-nums;letter-spacing:-1px;color:#5c5c5c;direction:ltr;unicode-bidi:isolate;display:block;text-align:right}
+  .t-num.long{font-size:56px}
+  .timer.on .t-num{color:#f0b23c}
+  .timer.soon .t-num{color:#ff6a5e}
+  .t-sub{font-size:14px;color:var(--mute);min-height:21px}
+  .t-ctl{display:grid;gap:10px}
+  .t-ctl .row{grid-template-columns:1fr 1fr}
+  .t-bar{grid-column:1/-1;height:10px;border-radius:5px;background:#2a2a2a;overflow:hidden}
+  .t-bar i{display:block;height:100%;width:0;background:var(--ac)}
+  .timer.soon .t-bar i{background:#ff6a5e}
+  .t-sub.air,.t-sub.warn{border-radius:6px;padding:0 10px;width:fit-content;margin-block:0}
+  .t-sub.air{background:#c62828;color:#fff;font-weight:700}
+  .t-sub.warn{background:#3a2a10;color:#ffd58a}
+  @media(min-width:960px){.viewer .frame{width:max(360px,min(100%,(100vh - 485px)*16/9));justify-self:center}}
+  @media(max-width:620px){.timer{grid-template-columns:1fr}}
+  dialog{background:var(--panel);color:var(--ink);border:1px solid #444;border-radius:12px;padding:20px;width:min(420px,92vw)}
+  dialog::backdrop{background:rgba(0,0,0,.6)}
+  dialog h2{font-size:20px;margin:0 0 8px}
+  dialog p{margin:0 0 8px;font-size:15px;color:#ffd58a}
+  dialog .row{margin-top:16px}
+  </style>
+  <div class="timer" id="timer" hidden>
+    <div>
+      <div class="t-lab" id="tLab">التايمر واقف</div>
+      <span class="t-num" id="tNum" role="timer">00:00</span>
+      <div class="t-sub" id="tSub"></div>
+    </div>
+    <div class="t-ctl">
+      <div class="row">
+        <label>يثبت (ثانية)<input type="number" id="aHold" min="0" max="7200" step="1" inputmode="numeric"></label>
+        <label>يطلع كل (دقيقة)<input type="number" id="aRep" min="0.5" max="1440" step="any" inputmode="decimal"></label>
+      </div>
+      <button class="btn main" id="tGo" disabled>شغّل التايمر</button>
+    </div>
+    <div class="t-bar"><i id="tBar"></i></div>
+  </div>
 </section>
 
 <style>
@@ -158,8 +198,6 @@ input[type=file]{display:none}
   .prog{height:8px;border-radius:4px;background:#2a2a2a;overflow:hidden}.prog i{display:block;height:100%;width:0;background:var(--ac)}
   .btn.air{background:#c62828;border-color:#c62828;color:#fff}
   .panel h3{font-size:14px;margin:4px 0 0;color:var(--ink)}
-  input[type=time]{min-height:44px;font-size:16px;background:#141414;border:1px solid var(--line);border-radius:8px;padding:0 12px;color:var(--ink);direction:ltr}
-  .cue{display:flex;justify-content:space-between;gap:8px;font-size:14px;padding:6px 0;border-top:1px solid var(--line)}
   </style>
   <section class="panel" id="atemPanel" hidden>
     <h2>المكسر ATEM</h2>
@@ -174,26 +212,21 @@ input[type=file]{display:none}
     <button class="btn main" id="aUp" disabled>ارفع اللور ثيرد للمكسر</button>
     <div class="prog"><i id="aProg"></i></div>
     <div class="astat" id="aUpSt"></div>
-    <label>مدة الظهور بعد ما يكتمل (ثانية)<input type="number" id="aHold" min="0" max="7200" step="1" inputmode="numeric"></label>
     <div class="row">
       <button class="btn air" id="aTake" disabled>شغّل على البرنامج</button>
       <button class="btn" id="aOut" disabled>طلّعه الحين</button>
     </div>
-    <h3>التايمر</h3>
-    <div class="row">
-      <label>يشتغل الساعة<input type="time" id="aAt" step="1"></label>
-      <label>يتكرر كل (دقيقة)<input type="number" id="aRep" min="0" max="600" step="1" inputmode="numeric"></label>
-      <label>كم مرة<input type="number" id="aCnt" min="1" max="500" step="1" inputmode="numeric"></label>
-    </div>
-    <div class="row">
-      <button class="btn" id="aSched" disabled>ضيفه للتايمر</button>
-      <button class="btn" id="aClr">امسح التايمر</button>
-    </div>
-    <div id="aCues"></div>
-    <p class="note">البرنامج يحط اللور ثيرد كامل في Clip 1 بس، ويحط الميديا بلاير على الكيير اللي تختاره بوضع Pre Multiplied. الخروج يشتغل لحاله بعد مدة الظهور، أو لما تضغط «طلّعه الحين».</p>
+    <p class="note" id="aHoldN"></p>
+    <p class="note">البرنامج يحط اللور ثيرد كامل في Clip 1 بس، ويحط الميديا بلاير على الكيير اللي تختاره بوضع Pre Multiplied. الخروج يشتغل لحاله بعد مدة الثبات، أو لما تضغط «طلّعه الحين».</p>
   </section>
 </div>
 </main>
+
+<dialog id="ask">
+  <h2>متأكد تبغى تقفل البرنامج؟</h2>
+  <div id="askWhy"></div>
+  <div class="row"><button class="btn" id="askNo" autofocus>لا، ارجع</button><button class="btn air" id="askYes">إي، اقفله</button></div>
+</dialog>
 
 <script>
 {
@@ -536,15 +569,21 @@ $('xWebm').onclick=async()=>{
 
 /* ---------- ATEM (computer app only) ---------- */
 if(LOCAL){
-  $('atemPanel').hidden=false;$('quit').hidden=false;
+  $('atemPanel').hidden=false;$('timer').hidden=false;$('quit').hidden=false;
   $('aeNote').textContent='الفريمات تنحفظ كصور منفصلة في مجلد exports داخل مجلد البرنامج. في الافتر افكت: File › Import، اختر أول صورة وفعّل «PNG Sequence».';
   $('xSeq').textContent='تصدير PNG Sequence (مجلد)';
   const api=(u,body)=>fetch('/api/atem/'+u,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(body||{})}).then(async r=>{const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||r.statusText);return j});
   let A={};const sec=s=>s<60?`${Math.round(s)} ث`:`${Math.floor(s/60)}:${String(Math.round(s%60)).padStart(2,'0')} د`;
-  const AS={ip:'192.168.10.240',dsk:1,mp:1,hold:10,rep:0,cnt:1};try{Object.assign(AS,JSON.parse(LS('lt3-atem')||'{}'))}catch(e){}
-  $('aIp').value=AS.ip;$('aDsk').value=AS.dsk;$('aMp').value=AS.mp;$('aHold').value=AS.hold;$('aRep').value=AS.rep;$('aCnt').value=AS.cnt;
-  const keepA=()=>{AS.ip=$('aIp').value.trim();AS.dsk=+$('aDsk').value;AS.mp=+$('aMp').value;AS.hold=Math.max(0,+$('aHold').value||0);AS.rep=Math.max(0,+$('aRep').value||0);AS.cnt=Math.max(1,+$('aCnt').value||1);LS('lt3-atem',JSON.stringify(AS))};
-  ['aIp','aDsk','aMp','aHold','aRep','aCnt'].forEach(id=>$(id).onchange=()=>{keepA();if(id==='aDsk'||id==='aMp')api('config',{dsk:AS.dsk,mp:AS.mp}).catch(()=>{})});
+  const AS={ip:'192.168.10.240',dsk:1,mp:1,hold:10,rep:5};try{Object.assign(AS,JSON.parse(LS('lt3-atem')||'{}'))}catch(e){}
+  if(!(AS.rep>0))AS.rep=5;
+  $('aIp').value=AS.ip;$('aDsk').value=AS.dsk;$('aMp').value=AS.mp;$('aHold').value=AS.hold;$('aRep').value=AS.rep;
+  const keepA=()=>{AS.ip=$('aIp').value.trim();AS.dsk=+$('aDsk').value;AS.mp=+$('aMp').value;AS.hold=Math.max(0,+$('aHold').value||0);AS.rep=+$('aRep').value||0;LS('lt3-atem',JSON.stringify(AS))};
+  ['aIp','aDsk','aMp','aHold','aRep'].forEach(id=>$(id).onchange=()=>{keepA();
+    if(id==='aDsk'||id==='aMp')api('config',{dsk:AS.dsk,mp:AS.mp}).catch(()=>{});
+    if((id==='aHold'||id==='aRep')&&A.timer)setTimer(); // change it while it runs
+    drawTimer()});
+  let tErr='';
+  const setTimer=()=>api('timer',{every:AS.rep,hold:AS.hold}).then(()=>{tErr=''}).catch(e=>{tErr=e.message}).then(refresh);
   const aMsg=m=>$('aUpSt').textContent=m;
   $('aConn').onclick=()=>{keepA();api('connect',{ip:AS.ip,dsk:AS.dsk,mp:AS.mp}).catch(e=>aMsg(e.message))};
   // one clip: [intro][identical full frames to pause on][outro], kept within the pool size
@@ -574,12 +613,37 @@ if(LOCAL){
   };
   $('aTake').onclick=()=>{keepA();api('take',{hold:AS.hold}).catch(e=>aMsg(e.message))};
   $('aOut').onclick=()=>api('out').catch(e=>aMsg(e.message));
-  $('aSched').onclick=()=>{keepA();const at=$('aAt').value;if(!at){aMsg('اختر الساعة اللي يشتغل فيها.');return}
-    api('schedule',{at:at.length===5?at+':00':at,hold:AS.hold,repeat:AS.rep,count:AS.cnt}).then(()=>aMsg('انضاف للتايمر ✓')).catch(e=>aMsg(e.message))};
-  $('aClr').onclick=()=>api('cues/clear').catch(()=>{});
-  $('quit').onclick=()=>{fetch('/api/quit',{method:'POST'}).catch(()=>{});document.body.innerHTML='<p style="padding:40px;font-size:18px">قفلت البرنامج. تقدر تسكّر هالنافذة.</p>'};
+  $('tGo').onclick=()=>{keepA();if(A.timer){tErr='';api('timer',{on:false}).then(refresh,e=>{tErr=e.message})}else setTimer()};
+  const clock=ms=>{const t=Math.max(0,Math.ceil(ms/1000)),h=Math.floor(t/3600),p=n=>String(n).padStart(2,'0');return(h?h+':':'')+p(Math.floor(t/60)%60)+':'+p(t%60)};
+  function drawTimer(){
+    const t=A.timer,now=Date.now(),ok=A.conn==='connected',ready=!!(A.clips&&A.clips.ready),left=t?t.next-now:0;
+    const soon=!!t&&left<=10000;
+    $('timer').className='timer'+(t?' on':'')+(soon?' soon':'');
+    $('tLab').textContent=t?(soon?'بيطلع الحين':'التشغيلة الجاية بعد'):'التايمر واقف';
+    const n=clock(t?left:AS.rep*60000);$('tNum').textContent=n;$('tNum').classList.toggle('long',n.length>5);
+    const sub=t?`الساعة ${fmtT(t.next)}${A.clips?` · «${A.clips.name}»`:''}`:ready?'أول تشغيلة تجي بعد هالمدة':ok?'ارفع اللور ثيرد للمكسر أول':'اتصل بالمكسر أول';
+    $('tBar').style.width=t?Math.min(100,Math.max(0,(now-t.base)/(t.next-t.base)*100))+'%':'0';
+    $('tGo').textContent=t?'وقّف التايمر':'شغّل التايمر';$('tGo').classList.toggle('main',!t);$('tGo').disabled=!t&&!(ok&&ready);
+    const air=A.phase&&A.phase!=='idle',out=Math.ceil((A.outAt-now)/1000);
+    const warn=tErr||(t&&!ok?'المكسر مو متصل، وما راح يطلع لين يرجع الاتصال':t&&!ready&&A.job.state!=='running'?'ارفع اللور ثيرد للمكسر عشان يطلع':t&&t.miss?'آخر تشغيلة ما طلعت: '+t.miss:'');
+    $('tSub').className='t-sub'+(air?' air':warn?' warn':'');
+    $('tSub').textContent=air?(A.phase==='out'||out<=0?'على الهواء · يطلع الحين':`على الهواء · يختفي بعد ${sec(out)}`):warn||sub;
+    $('aHoldN').textContent=`يثبت ${sec(AS.hold)}. تغيّر المدة من التايمر تحت المعاينة.`;
+  }
+  // closing the window with X: the app then asks whether to quit (a reload doesn't ask)
+  const alive=new EventSource('/api/alive');
+  addEventListener('pagehide',()=>navigator.sendBeacon('/api/bye'));
+  addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
+  $('quit').onclick=()=>{
+    const why=[A.phase&&A.phase!=='idle'&&'اللور ثيرد على الهواء الحين، وبينشال قبل ما يقفل البرنامج.',A.timer&&'التايمر شغّال، وبيوقف إذا قفلته.',A.job&&A.job.state==='running'&&'فيه رفع للمكسر ما خلص، وبيوقف.'].filter(Boolean);
+    $('askWhy').innerHTML=why.map(w=>`<p>${w}</p>`).join('');$('ask').showModal()};
+  $('askNo').onclick=()=>$('ask').close();
+  $('askYes').onclick=()=>{alive.close();clearInterval(tick);stopped=true;fetch('/api/quit',{method:'POST'}).catch(()=>{});document.body.innerHTML='<p style="padding:40px;font-size:18px">قفلت البرنامج. تقدر تسكّر هالنافذة.</p>'};
   const fmtT=ms=>new Date(ms).toLocaleTimeString('ar-SA-u-nu-latn',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+  let stopped=false,pollT=0;
+  const refresh=()=>{clearTimeout(pollT);return poll()};
   async function poll(){
+    if(stopped)return;
     try{
       A=await fetch('/api/atem/status').then(r=>r.json());
       const ok=A.conn==='connected',air=!!A.onAir;
@@ -589,14 +653,14 @@ if(LOCAL){
       $('aUp').disabled=!ok||A.job.state==='running';
       $('aTake').disabled=!ok||!(up&&up.ready)||A.phase!=='idle';
       $('aOut').disabled=!ok||A.phase==='idle'||A.phase==='out';
-      $('aSched').disabled=!ok||!(up&&up.ready);
       if(A.job.state==='running'){$('aProg').style.width=(50+A.job.done/Math.max(1,A.job.total)*50)+'%';aMsg(`أرفع للمكسر ${A.job.done} من ${A.job.total}…${A.job.attempt>1?` (محاولة ${A.job.attempt})`:''}`)}
       else if(A.job.state==='done'&&A.job.at!==poll.lastDone){poll.lastDone=A.job.at;$('aProg').style.width='100%';aMsg(`انرفع ✓ خلال ${sec(A.job.secs)}`)}
       else if(A.job.state==='error'&&A.job.at!==poll.lastErr){poll.lastErr=A.job.at;aMsg('ما قدرت أرفع: '+A.job.error)}
-      $('aCues').innerHTML=(A.cues||[]).map(c=>`<div class="cue"><span>${fmtT(c.at)}</span><span>ظهور ${sec(c.hold)}${c.repeat?` · كل ${c.repeat} د · باقي ${c.left}`:''}</span></div>`).join('')||'<p class="note">ما فيه شي في التايمر.</p>';
+      drawTimer();
     }catch(e){$('aStat').textContent='البرنامج نفسه مو شغّال'}
-    setTimeout(poll,600);
+    clearTimeout(pollT);if(!stopped)pollT=setTimeout(poll,600);
   }
+  const tick=setInterval(()=>{if(A.job)drawTimer()},200);
   poll();
 }
 

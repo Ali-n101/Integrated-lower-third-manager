@@ -6,7 +6,7 @@ const http = require('http');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { exec } = require('child_process');
+const { exec, spawn } = require('child_process');
 const { Atem, Enums, Util } = require('atem-connection');
 const { PNG } = require('pngjs');
 
@@ -255,25 +255,39 @@ async function out() {
 }
 
 /* ----------------------------------------------------------------- timer */
-let cues = []; // {id, at, hold, repeat(min), left}
-let cueId = 0;
-function nextAt(hms) {
-  const [h, m, s] = hms.split(':').map(Number);
-  const d = new Date();
-  d.setHours(h, m, s || 0, 0);
-  if (d.getTime() < Date.now() - 1000) d.setDate(d.getDate() + 1);
-  return d.getTime();
+// One repeating timer: shows the lower third every `every` minutes for `hold` seconds, until stopped.
+let timer = null; // {every, hold, base: when the current countdown began, next, miss: why the last run was skipped}
+const TIMER_GRACE = 10000; // how late a run may start; later than that, skip to the next one
+
+function setTimer(every, hold) {
+  const ms = every * 60000;
+  if (!(every > 0) || every > 1440) throw new Error('اكتب كل كم دقيقة يطلع');
+  if (cfg.clips && introMs() + hold * 1000 + outroMs() + 2000 > ms) throw new Error('لازم وقت التكرار يكون أطول من مدة الثبات');
+  const now = Date.now();
+  if (!timer) timer = { every, hold, base: now, next: now + ms, miss: '' };
+  else {
+    if (every !== timer.every) {
+      timer.next = timer.base + ms;
+      if (timer.next < now + TIMER_GRACE) { timer.base = now; timer.next = now + ms; } // never jump on air by surprise
+    }
+    timer.every = every; timer.hold = hold;
+  }
+  log('timer: every', every, 'min, hold', hold);
+}
+function restartCountdown(from) {
+  timer.base = from;
+  timer.next = from + timer.every * 60000;
+  if (timer.next <= Date.now()) { timer.base = Date.now(); timer.next = timer.base + timer.every * 60000; } // e.g. after the PC slept
 }
 setInterval(() => {
-  const now = Date.now();
-  for (const c of cues) {
-    if (now < c.at || live.phase !== 'idle' || conn.state !== 'connected') continue;
-    take(c.hold).catch((e) => log('cue failed', e.message));
-    c.left--;
-    if (c.repeat > 0 && c.left > 0) c.at += c.repeat * 60000; else c.done = true;
-    break;
-  }
-  cues = cues.filter((c) => !c.done);
+  const now = Date.now(), t = timer;
+  if (!t || now < t.next) return;
+  const busy = conn.state !== 'connected' ? 'المكسر مو متصل' : job.state === 'running' ? 'كان فيه رفع للمكسر' : live.phase !== 'idle' ? 'اللور ثيرد كان ظاهر' : '';
+  const late = now - t.next > TIMER_GRACE;
+  if (busy && !late) return;
+  restartCountdown(t.next);
+  if (busy || late) { t.miss = busy || 'فات وقته'; log('timer run skipped:', t.miss); return; }
+  take(t.hold).then(() => { t.miss = ''; }).catch((e) => { t.miss = e.message; log('timer run failed', e.message); });
 }, 250);
 
 /* ------------------------------------------------------------------ http */
@@ -357,8 +371,23 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/quit' && req.method === 'POST') {
       json(res, 200, { ok: true });
-      log('quit requested');
-      setTimeout(async () => { if (atem) await atem.disconnect().catch(() => {}); process.exit(0); }, 300);
+      quit();
+      return;
+    }
+    // Every open window holds this stream, so we know when the last one is gone
+    if (p === '/api/alive' && req.method === 'GET') {
+      res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
+      res.write(': ok\n\n');
+      windows.add(res);
+      res.on('close', () => windows.delete(res));
+      cancelAsk(); // reloaded or reopened: no need to ask any more
+      return;
+    }
+    // Sent by a window as it closes (or reloads)
+    if (p === '/api/bye' && req.method === 'POST') {
+      json(res, 200, { ok: true });
+      clearTimeout(byeTimer);
+      byeTimer = setTimeout(askQuit, 2500); // a reload is back well before this
       return;
     }
 
@@ -368,7 +397,7 @@ const server = http.createServer(async (req, res) => {
       const dsk = atem && atem.state && atem.state.video && atem.state.video.downstreamKeyers && atem.state.video.downstreamKeyers[k];
       return json(res, 200, {
         conn: conn.state, error: conn.error, ...info(), clips: clipsReady(), job, phase: live.phase,
-        onAir: !!(dsk && dsk.onAir), outAt: live.outAt, cues: cues.map(({ at, hold, repeat, left }) => ({ at, hold, repeat, left })),
+        onAir: !!(dsk && dsk.onAir), outAt: live.outAt, timer,
       });
     }
     if (req.method !== 'POST' && p.startsWith('/api/atem/')) return json(res, 405, { error: 'POST only' });
@@ -405,21 +434,63 @@ const server = http.createServer(async (req, res) => {
       upload(String(body.name || 'LT').slice(0, 40)).catch((e) => { job.state = 'error'; job.error = e.message; job.at = Date.now(); });
       return json(res, 200, { ok: true });
     }
-    if (p === '/api/atem/take') { await take(body.hold); return json(res, 200, { ok: true }); }
+    if (p === '/api/atem/take') { await take(body.hold); if (timer) restartCountdown(Date.now()); return json(res, 200, { ok: true }); }
     if (p === '/api/atem/out') { out().catch((e) => log('out failed', e.message)); return json(res, 200, { ok: true }); }
-    if (p === '/api/atem/schedule') {
-      if (!/^\d{2}:\d{2}(:\d{2})?$/.test(body.at || '')) return json(res, 400, { error: 'الوقت مو صحيح' });
-      cues.push({ id: ++cueId, at: nextAt(body.at), hold: Math.max(0, Number(body.hold) || 0), repeat: Math.max(0, Number(body.repeat) || 0), left: Math.max(1, body.count | 0 || 1) });
-      cues.sort((a, b) => a.at - b.at);
+    if (p === '/api/atem/timer') {
+      if (body.on === false) { if (timer) log('timer stopped'); timer = null; }
+      else setTimer(Number(body.every), Math.min(7200, Math.max(0, Number(body.hold) || 0)));
       return json(res, 200, { ok: true });
     }
-    if (p === '/api/atem/cues/clear') { cues = []; return json(res, 200, { ok: true }); }
     return json(res, 404, { error: 'not found' });
   } catch (e) {
     log('error', p, e.message);
     return json(res, 500, { error: e.message });
   }
 });
+
+/* ------------------------------------------------- closing with the X button */
+const windows = new Set();
+let byeTimer = null, asking = null, quitting = false;
+
+function cancelAsk() {
+  clearTimeout(byeTimer);
+  if (asking) { const c = asking; asking = null; c.kill(); }
+}
+
+// Last window closed: ask "quit?" in a Windows message box. Nothing stops until the answer is Yes.
+function askQuit() {
+  if (windows.size || asking || quitting || process.platform !== 'win32') return;
+  log('window closed — asking to quit');
+  const args = [path.join(ROOT, 'confirm-close.vbs'), timer ? '1' : '0', live.phase !== 'idle' ? '1' : '0', job.state === 'running' ? '1' : '0'];
+  const c = spawn('wscript.exe', args, { stdio: 'ignore' });
+  asking = c;
+  const done = (code) => {
+    if (asking !== c) return; // cancelled, or already handled
+    asking = null;
+    if (code === 6) return quit(); // vbYes
+    log(code === 7 ? 'quit declined — reopening window' : `quit question failed (${code}) — staying open`);
+    openWindow();
+  };
+  c.on('error', (e) => done(e.message));
+  c.on('exit', done);
+}
+
+async function quit() {
+  if (quitting) return;
+  quitting = true;
+  cancelAsk();
+  timer = null;
+  log('quit requested');
+  setTimeout(() => process.exit(0), 20000); // never hang on the switcher
+  await sleep(300);
+  // never leave the lower third stuck on Program
+  if (live.phase !== 'idle' && conn.state === 'connected') {
+    await out().catch((e) => log('out failed', e.message));
+    while (live.phase !== 'idle' && conn.state === 'connected') await sleep(100);
+  }
+  if (atem) await atem.disconnect().catch(() => {});
+  process.exit(0);
+}
 
 function openWindow() {
   const url = `http://localhost:${PORT}`;
