@@ -225,7 +225,13 @@ const RTL=/[֐-ࣿיִ-ﻼ]/;
 
 /* fonts */
 const FAM={name:null,title:null};
-const fontStr=(w,px)=>w==='name'?(FAM.name?`400 ${px}px AJannat, Tajawal`:`500 ${px}px Tajawal`):(FAM.title||FAM.name?`700 ${px}px AJannat, Tajawal`:`700 ${px}px Tajawal`);
+// uploaded font first, then A Jannat LT if it is installed on this computer, then Tajawal
+const SYS='"A Jannat LT", "AJannatLT", "Janna LT"';
+const fontStr=(w,px)=>w==='name'?`${FAM.name?400:500} ${px}px ${FAM.name?'AJannat, ':''}${SYS}, Tajawal`:`700 ${px}px ${FAM.title||FAM.name?'AJannat, ':''}${SYS}, Tajawal`;
+// tell the person when the installed font is being used (widths differ from the monospace fallback only if it exists)
+function sysFontNote(){try{if(FAM.name||FAM.title)return;const c=document.createElement('canvas').getContext('2d'),t='الخطيب الحسيني ١٤٤٨';
+  c.font=`60px ${SYS}, monospace`;const a=c.measureText(t).width;c.font='60px monospace';
+  if(Math.abs(a-c.measureText(t).width)>0.5){$('fFont').textContent='A Jannat LT من الويندوز ✓';$('uFont').classList.add('ok');$('fontInfo').textContent='الخط مثبّت على هالكمبيوتر، ويشتغل بدون رفع.'}}catch(e){}}
 
 /* logo */
 let LOGO=null; // {img, mode:'frame'|'fit'}
@@ -361,7 +367,7 @@ async function setFont(which,buf,label,save){
 }
 function fontUI(){
   const n=FAM.name,t=FAM.title;$('uFont').classList.toggle('ok',!!(n||t));
-  $('fFont').textContent=n&&t?'العادي + البولد ✓':n?'العادي ✓ · البولد ناقص':t?'البولد ✓ · العادي ناقص':'Tajawal مؤقتاً';
+  $('fFont').textContent=n&&t?'العادي + البولد ✓':n?'العادي ✓ · البولد ناقص':t?'البولد ✓ · العادي ناقص':'Tajawal مؤقتاً';if(!n&&!t)sysFontNote();
   $('fontInfo').textContent=`الاسم: ${n||'Tajawal (ارفع AJannatLT)'} · العنوان: ${t||(n?n+' بولد تلقائي':'Tajawal (ارفع AJannatLT-Bold)')}`;
 }
 $('fileFont').onchange=async()=>{
@@ -594,7 +600,7 @@ if(LOCAL){
   poll();
 }
 
-sync();fontsReady();requestAnimationFrame(loop);
+sync();fontsReady();sysFontNote();requestAnimationFrame(loop);
 }
 </script>
 </body>
