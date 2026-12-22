@@ -1,0 +1,439 @@
+'use strict';
+// Lower third maker — local app. Serves the tool at http://localhost:5155 and talks to the ATEM switcher.
+// Detailed transfer logging (Start (debug log).bat sets LT_DEBUG=1); must be set before atem-connection loads
+if (process.env.LT_DEBUG) process.env.DEBUG = 'atem-connection:data-transfer*,atem-connection:atem';
+const http = require('http');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const { exec } = require('child_process');
+const { Atem, Enums, Util } = require('atem-connection');
+const { PNG } = require('pngjs');
+
+const PORT = 5155;
+const ROOT = __dirname;
+const PUB = path.join(ROOT, 'public');
+const DIR = {
+  assets: path.join(ROOT, 'assets'),
+  fonts: path.join(ROOT, 'fonts'),
+  exports: path.join(ROOT, 'exports'),
+  cache: path.join(ROOT, '.cache'),
+};
+for (const d of Object.values(DIR)) fs.mkdirSync(d, { recursive: true });
+
+const CFG_FILE = path.join(ROOT, 'config.json');
+let cfg = { ip: '192.168.10.240', dsk: 1, mp: 1, clips: null };
+try { Object.assign(cfg, JSON.parse(fs.readFileSync(CFG_FILE, 'utf8'))); } catch (e) { /* first run */ }
+const saveCfg = () => fsp.writeFile(CFG_FILE, JSON.stringify(cfg, null, 2)).catch(() => {});
+
+const log = (...a) => console.log(new Date().toLocaleTimeString(), ...a);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/* ------------------------------------------------------------------ ATEM */
+let atem = null;
+const conn = { state: 'disconnected', error: '' };
+
+async function connect(ip) {
+  if (atem) {
+    const old = atem;
+    atem = null;
+    old.removeAllListeners();
+    await old.disconnect().catch(() => {});
+    await old.destroy().catch(() => {});
+  }
+  const a = new Atem();
+  atem = a;
+  conn.state = 'connecting';
+  conn.error = '';
+  a.on('connected', () => { if (atem === a) { conn.state = 'connected'; conn.error = ''; log('ATEM connected', ip, info().model); } });
+  a.on('disconnected', () => { if (atem === a) { conn.state = 'connecting'; log('ATEM disconnected, retrying'); } });
+  a.on('error', (e) => { if (atem === a) conn.error = String(e && e.message || e); });
+  a.connect(ip).catch((e) => { if (atem === a) { conn.state = 'error'; conn.error = String(e && e.message || e); } });
+}
+
+function fpsOf(modeName) {
+  // e.g. N4KHDp2997, N1080p25, N1080i5994
+  const m = /([pi])(\d+)$/.exec(modeName || '');
+  if (!m) return null;
+  const d = m[2];
+  let f = d.length > 2 ? Number(d) / 100 : Number(d);
+  if (f === 23.98) f = 24000 / 1001;
+  if (f === 29.97) f = 30000 / 1001;
+  if (f === 59.94) f = 60000 / 1001;
+  if (m[1] === 'i') f /= 2; // interlaced: frames, not fields
+  return f;
+}
+
+function info() {
+  const s = atem && atem.state;
+  if (!s) return {};
+  const vm = s.settings && s.settings.videoMode;
+  const name = Enums.VideoMode[vm] || '';
+  const mi = Util.getVideoModeInfo(vm);
+  const fps = fpsOf(name);
+  const pool = s.settings && s.settings.mediaPool;
+  const capacity = pool ? pool.maxFrames.reduce((a, b) => a + b, 0) + pool.unassignedFrames : null;
+  return {
+    model: s.info && s.info.productIdentifier,
+    video: mi && fps ? { width: mi.width, height: mi.height, fps, label: `${mi.height}${name.includes('i') && !name.includes('4K') ? 'i' : 'p'}${Math.round(fps * 100) / 100}` } : null,
+    pool: pool ? { maxFrames: pool.maxFrames, unassigned: pool.unassignedFrames, capacity } : null,
+    clipCount: s.info && s.info.mediaPool && s.info.mediaPool.clipCount,
+  };
+}
+
+function clipsReady() {
+  const c = cfg.clips;
+  if (!c || !c.total || !atem || !atem.state) return null;
+  const pool = atem.state.media && atem.state.media.clipPool;
+  const ok = pool && pool[0] && pool[0].isUsed && pool[0].name === c.tag;
+  return { ...c, ready: !!ok };
+}
+
+/* ---------------------------------------------------------------- upload */
+const job = { state: 'idle', done: 0, total: 0, error: '', at: 0, secs: 0, attempt: 0, clip: 1 };
+let pending = null; // {total, parts:[intro, pad, outro], w, h}
+
+async function* clipFrames(n, w, h) {
+  for (let i = 0; i < n; i++) {
+    const buf = await fsp.readFile(path.join(DIR.cache, `c0_${i}.png`));
+    const png = PNG.sync.read(buf);
+    if (png.width !== w || png.height !== h) throw new Error(`frame size ${png.width}x${png.height} ≠ ${w}x${h}`);
+    const d = png.data;
+    // pre-multiply fill by key so the DSK can run in Pre Multiplied mode
+    for (let p = 0; p < d.length; p += 4) {
+      const a = d[p + 3];
+      if (a === 255) continue;
+      if (a === 0) { d[p] = d[p + 1] = d[p + 2] = 0; continue; }
+      d[p] = (d[p] * a + 127) / 255 | 0;
+      d[p + 1] = (d[p + 1] * a + 127) / 255 | 0;
+      d[p + 2] = (d[p + 2] * a + 127) / 255 | 0;
+    }
+    job.done = i + 1;
+    if (i % 10 === 0 || i === n - 1) log(`  clip 1: frame ${i + 1}/${n}`);
+    yield d;
+  }
+}
+
+// The whole lower third goes in Clip 1 only (Clip 2 does not accept uploads on this switcher in UHD):
+// [intro][a few identical full frames][outro]. The player pauses on one of the full frames for the hold.
+async function upload(name) {
+  if (!pending) throw new Error('no frames');
+  if (conn.state !== 'connected') throw new Error('المكسر مو متصل');
+  if (live.phase !== 'idle') throw new Error('اللور ثيرد شغال على البرنامج، انتظر لين يطلع');
+  const { total, parts, w, h } = pending;
+  const inf = info();
+  if (inf.video && (inf.video.width !== w || inf.video.height !== h)) throw new Error('فورمات المكسر تغيّر، ارفع من جديد');
+  const pool = inf.pool;
+  job.state = 'running'; job.done = 0; job.total = total; job.error = ''; job.attempt = 0;
+  const t0 = Date.now();
+  try {
+    await freePlayers();
+    if (pool) {
+      if (total > pool.capacity) throw new Error(`يحتاج ${total} فريم والمكسر يتسع ${pool.capacity}`);
+      if (pool.maxFrames[0] < total) {
+        const want = pool.maxFrames.map(() => 0);
+        want[0] = total;
+        want[1] = pool.capacity - total;
+        log('resizing media pool: clip 1 =', total, 'frames, clip 2 =', want[1]);
+        await atem.setMediaPoolSettings({ maxFrames: want });
+        for (let i = 0; i < 40; i++) {
+          const mp = atem.state.settings.mediaPool;
+          if (mp && mp.maxFrames[0] >= total) break;
+          await sleep(250);
+        }
+        await sleep(3000);
+        const now = atem.state.settings.mediaPool;
+        if (now && now.maxFrames[0] < total) throw new Error(`المكسر ما قبل يكبّر Clip 1 إلى ${total} فريم (صار ${now.maxFrames[0]}). كبّره من ATEM Software Control في Media Pool`);
+      }
+    }
+    const tag = 'LT ' + Date.now().toString(36).slice(-4);
+    for (let attempt = 1; ; attempt++) {
+      job.attempt = attempt; job.done = 0;
+      log(`uploading clip 1 (${total} frames: ${parts.join(' + ')}), attempt ${attempt}`);
+      try {
+        await atem.uploadClip(0, clipFrames(total, w, h), tag);
+        break;
+      } catch (e) {
+        log(`attempt ${attempt} failed at frame ${job.done}: ${e && e.message || e}`);
+        if (attempt >= 3) throw e;
+        for (let i = 0; i < 40 && conn.state !== 'connected'; i++) await sleep(500);
+        await sleep(4000);
+      }
+    }
+    cfg.clips = { tag, name, total, n1: parts[0], pad: parts[1], n2: parts[2], fps: inf.video ? inf.video.fps : null, w, h };
+    saveCfg();
+    job.state = 'done'; job.secs = (Date.now() - t0) / 1000; job.at = Date.now();
+    log('uploaded', name, total, 'frames', `${job.secs.toFixed(1)}s`);
+    await primePlayer().catch(() => {});
+  } catch (e) {
+    job.state = 'error'; job.error = String(e && e.message || e); job.at = Date.now();
+    log('upload failed', job.error, `(${job.done}/${job.total} frames sent)`);
+  }
+}
+
+// A media player that still has one of our clips loaded can block writing that clip:
+// park it on a still first (never one whose output is on Program right now)
+async function freePlayers() {
+  const players = (atem.state.media && atem.state.media.players) || [];
+  const onProgram = new Set(atem.listVisibleInputs ? atem.listVisibleInputs('program') : []);
+  for (let mp = 0; mp < players.length; mp++) {
+    const pl = players[mp];
+    if (!pl || pl.sourceType !== Enums.MediaSourceType.Clip) continue;
+    if (onProgram.has(MP_FILL(mp + 1))) throw new Error(`Media Player ${mp + 1} شغال على البرنامج بكلب، طلّعه من البرنامج أول`);
+    log(`parking media player ${mp + 1} on still 1 before upload`);
+    await atem.setMediaPlayerSettings({ playing: false }, mp).catch(() => {});
+    await atem.setMediaPlayerSource({ sourceType: Enums.MediaSourceType.Still, stillIndex: 0 }, mp);
+  }
+  await sleep(500);
+}
+
+/* --------------------------------------------------------------- playout */
+// Clip 1 = [intro][pad: identical full frames][outro]. Play from 0, pause in the middle of the pad
+// (all full frames, so a few ms of timing error is invisible), resume for the outro.
+const live = { phase: 'idle', since: 0, outAt: 0 };
+let timers = [];
+const later = (ms, fn) => { const t = setTimeout(() => { timers = timers.filter((x) => x !== t); fn(); }, ms); timers.push(t); };
+const mpIndex = () => cfg.mp - 1;
+const dskIndex = () => cfg.dsk - 1;
+const MP_FILL = (mp) => 3000 + mp * 10; // MP1 = 3010
+const MP_KEY = (mp) => 3001 + mp * 10; // MP1 Key = 3011
+
+async function primePlayer() {
+  const mp = mpIndex();
+  await atem.setMediaPlayerSource({ sourceType: Enums.MediaSourceType.Clip, clipIndex: 0 }, mp);
+  await atem.setMediaPlayerSettings({ loop: false, playing: false, atBeginning: true }, mp);
+}
+
+const fpsC = () => (cfg.clips && cfg.clips.fps) || 25;
+const holdFrame = () => { const c = cfg.clips; return c.n1 + Math.floor(c.pad / 2); };
+function introMs() { return ((holdFrame() + 0.5) / fpsC()) * 1000; }
+function outroMs() { const c = cfg.clips; return ((c.total - holdFrame()) / fpsC()) * 1000; }
+
+async function take(holdSec) {
+  if (conn.state !== 'connected') throw new Error('المكسر مو متصل');
+  const c = clipsReady();
+  if (!c || !c.ready) throw new Error('ارفع اللور ثيرد للمكسر أول');
+  if (live.phase !== 'idle') throw new Error('اللور ثيرد شغال أصلاً');
+  const mp = mpIndex(), k = dskIndex();
+  live.phase = 'in';
+  try {
+    await primePlayer();
+    await atem.setDownstreamKeyFillSource(MP_FILL(cfg.mp), k);
+    await atem.setDownstreamKeyCutSource(MP_KEY(cfg.mp), k);
+    await atem.setDownstreamKeyGeneralProperties({ preMultiply: true }, k);
+    await sleep(150);
+    await atem.setDownstreamKeyOnAir(true, k);
+    await atem.setMediaPlayerSettings({ playing: true }, mp);
+  } catch (e) { live.phase = 'idle'; throw e; }
+  live.since = Date.now();
+  log('ON AIR', c.name, 'hold', holdSec);
+  // stop on a full frame in the middle of the pad
+  later(introMs(), () => {
+    if (live.phase !== 'in') return;
+    atem.setMediaPlayerSettings({ playing: false, clipFrame: holdFrame() }, mp).catch((e) => log('pause failed', e.message));
+    live.phase = 'hold';
+  });
+  const hold = Math.max(0, Number(holdSec) || 0);
+  live.outAt = live.since + introMs() + hold * 1000;
+  later(introMs() + 120 + hold * 1000, () => out().catch((e) => log('out failed', e.message)));
+}
+
+async function out() {
+  if (live.phase === 'idle' || live.phase === 'out') return;
+  const wait = live.since + introMs() + 120 - Date.now();
+  if (wait > 0) { live.outAt = Date.now() + wait; await sleep(wait); }
+  if (live.phase === 'idle' || live.phase === 'out') return;
+  live.phase = 'out';
+  const mp = mpIndex(), k = dskIndex();
+  await atem.setMediaPlayerSettings({ playing: true }, mp);
+  log('OUT');
+  await sleep(outroMs() + 300);
+  await atem.setDownstreamKeyOnAir(false, k).catch(() => {});
+  await primePlayer().catch(() => {});
+  live.phase = 'idle';
+  log('OFF AIR');
+}
+
+/* ----------------------------------------------------------------- timer */
+let cues = []; // {id, at, hold, repeat(min), left}
+let cueId = 0;
+function nextAt(hms) {
+  const [h, m, s] = hms.split(':').map(Number);
+  const d = new Date();
+  d.setHours(h, m, s || 0, 0);
+  if (d.getTime() < Date.now() - 1000) d.setDate(d.getDate() + 1);
+  return d.getTime();
+}
+setInterval(() => {
+  const now = Date.now();
+  for (const c of cues) {
+    if (now < c.at || live.phase !== 'idle' || conn.state !== 'connected') continue;
+    take(c.hold).catch((e) => log('cue failed', e.message));
+    c.left--;
+    if (c.repeat > 0 && c.left > 0) c.at += c.repeat * 60000; else c.done = true;
+    break;
+  }
+  cues = cues.filter((c) => !c.done);
+}, 250);
+
+/* ------------------------------------------------------------------ http */
+const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.woff2': 'font/woff2', '.woff': 'font/woff', '.ttf': 'font/ttf', '.otf': 'font/otf', '.json': 'application/json', '.svg': 'image/svg+xml', '.webm': 'video/webm', '.zip': 'application/zip' };
+const safe = (s) => String(s || '').replace(/[^\p{L}\p{N}._ -]+/gu, '_').replace(/^\.+/, '').slice(0, 120);
+function readBody(req, limit = 400 * 1024 * 1024) {
+  return new Promise((ok, no) => {
+    const chunks = []; let n = 0;
+    req.on('data', (c) => { n += c.length; if (n > limit) { no(new Error('too large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => ok(Buffer.concat(chunks)));
+    req.on('error', no);
+  });
+}
+const json = (res, code, obj) => { res.writeHead(code, { 'content-type': 'application/json; charset=utf-8' }); res.end(JSON.stringify(obj)); };
+async function sendFile(res, file) {
+  try {
+    const data = await fsp.readFile(file);
+    res.writeHead(200, { 'content-type': MIME[path.extname(file).toLowerCase()] || 'application/octet-stream', 'cache-control': 'no-store' });
+    res.end(data);
+  } catch (e) { res.writeHead(404); res.end('not found'); }
+}
+const inside = (base, p) => { const r = path.resolve(base, p); return r === base || r.startsWith(base + path.sep) ? r : null; };
+
+function fontList() {
+  return fs.readdirSync(DIR.fonts).filter((f) => /\.(ttf|otf|woff2?)$/i.test(f)).map((f) => {
+    const m = /^(name|title)__(.+)$/.exec(f);
+    const label = (m ? m[2] : f).replace(/\.[^.]+$/, '');
+    const which = m ? m[1] : (/bold|bd|black|heavy/i.test(f) ? 'title' : 'name');
+    return { which, label, url: '/fonts/' + encodeURIComponent(f) };
+  });
+}
+
+const server = http.createServer(async (req, res) => {
+  const u = new URL(req.url, 'http://localhost');
+  const p = decodeURIComponent(u.pathname);
+  const q = (k) => u.searchParams.get(k);
+  try {
+    if (req.method === 'GET' && p === '/') return sendFile(res, path.join(PUB, 'index.html'));
+    if (req.method === 'GET' && p.startsWith('/lib/')) { const f = inside(PUB, p.slice(1)); return f ? sendFile(res, f) : json(res, 404, {}); }
+    if (req.method === 'GET' && p.startsWith('/fonts/')) { const f = inside(DIR.fonts, p.slice(7)); return f ? sendFile(res, f) : json(res, 404, {}); }
+    if (req.method === 'GET' && p === '/assets/logo.png') return sendFile(res, path.join(DIR.assets, 'logo.png'));
+
+    if (p === '/api/fonts') return json(res, 200, fontList());
+    if (p === '/api/font' && req.method === 'POST') {
+      const which = q('which') === 'title' ? 'title' : 'name';
+      for (const f of fs.readdirSync(DIR.fonts)) if (f.startsWith(which + '__')) fs.unlinkSync(path.join(DIR.fonts, f));
+      const ext = '.ttf';
+      await fsp.writeFile(path.join(DIR.fonts, `${which}__${safe(q('name')) || which}${ext}`), await readBody(req));
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/logo' && req.method === 'GET') {
+      if (!fs.existsSync(path.join(DIR.assets, 'logo.png'))) return json(res, 404, {});
+      let meta = { mode: 'frame', label: 'logo.png' };
+      try { meta = { ...meta, ...JSON.parse(fs.readFileSync(path.join(DIR.assets, 'logo.json'), 'utf8')) }; } catch (e) {}
+      return json(res, 200, { url: '/assets/logo.png?v=' + fs.statSync(path.join(DIR.assets, 'logo.png')).mtimeMs, ...meta });
+    }
+    if (p === '/api/logo' && req.method === 'POST') {
+      await fsp.writeFile(path.join(DIR.assets, 'logo.png'), await readBody(req));
+      await fsp.writeFile(path.join(DIR.assets, 'logo.json'), JSON.stringify({ mode: q('mode') === 'fit' ? 'fit' : 'frame', label: safe(q('label')) || 'logo.png' }));
+      return json(res, 200, { ok: true });
+    }
+
+    if (p === '/api/save' && req.method === 'POST') {
+      const sub = safe(q('dir'));
+      const dir = sub ? path.join(DIR.exports, sub) : DIR.exports;
+      await fsp.mkdir(dir, { recursive: true });
+      const file = path.join(dir, safe(q('name')) || 'file.bin');
+      await fsp.writeFile(file, await readBody(req));
+      return json(res, 200, { path: file });
+    }
+    if (p === '/api/clear' && req.method === 'POST') {
+      const sub = safe(q('dir'));
+      if (sub) await fsp.rm(path.join(DIR.exports, sub), { recursive: true, force: true });
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/open' && req.method === 'POST') {
+      const sub = safe(q('dir'));
+      const dir = sub ? path.join(DIR.exports, sub) : DIR.exports;
+      if (process.platform === 'win32') exec(`explorer "${dir}"`);
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/quit' && req.method === 'POST') {
+      json(res, 200, { ok: true });
+      log('quit requested');
+      setTimeout(async () => { if (atem) await atem.disconnect().catch(() => {}); process.exit(0); }, 300);
+      return;
+    }
+
+    // ---- ATEM
+    if (p === '/api/atem/status') {
+      const k = dskIndex();
+      const dsk = atem && atem.state && atem.state.video && atem.state.video.downstreamKeyers && atem.state.video.downstreamKeyers[k];
+      return json(res, 200, {
+        conn: conn.state, error: conn.error, ...info(), clips: clipsReady(), job, phase: live.phase,
+        onAir: !!(dsk && dsk.onAir), outAt: live.outAt, cues: cues.map(({ at, hold, repeat, left }) => ({ at, hold, repeat, left })),
+      });
+    }
+    if (req.method !== 'POST' && p.startsWith('/api/atem/')) return json(res, 405, { error: 'POST only' });
+    if (p === '/api/atem/frame') {
+      const ci = q('clip') === '1' ? 1 : 0, i = Math.max(0, parseInt(q('i'), 10) || 0);
+      await fsp.writeFile(path.join(DIR.cache, `c${ci}_${i}.png`), await readBody(req));
+      return json(res, 200, { ok: true });
+    }
+    const body = p.startsWith('/api/atem/') ? JSON.parse((await readBody(req, 1e6)).toString() || '{}') : {};
+    if (p === '/api/atem/connect') {
+      cfg.ip = String(body.ip || cfg.ip).trim();
+      if (body.dsk) cfg.dsk = body.dsk === 2 ? 2 : 1;
+      if (body.mp) cfg.mp = body.mp === 2 ? 2 : 1;
+      saveCfg();
+      await connect(cfg.ip);
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/atem/config') {
+      if (live.phase !== 'idle') return json(res, 409, { error: 'غيّر الإعدادات بعد ما يطلع اللور ثيرد' });
+      if (body.dsk) cfg.dsk = body.dsk === 2 ? 2 : 1;
+      if (body.mp) cfg.mp = body.mp === 2 ? 2 : 1;
+      saveCfg();
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/atem/begin') {
+      const parts = (body.parts || []).map((x) => Math.max(0, x | 0));
+      if (parts.length !== 3 || !parts[0] || !parts[2]) return json(res, 400, { error: 'bad plan' });
+      for (const f of fs.readdirSync(DIR.cache)) fs.unlinkSync(path.join(DIR.cache, f));
+      pending = { total: parts[0] + parts[1] + parts[2], parts, w: body.w | 0, h: body.h | 0 };
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/atem/upload') {
+      if (job.state === 'running') return json(res, 409, { error: 'فيه رفع شغال' });
+      upload(String(body.name || 'LT').slice(0, 40)).catch((e) => { job.state = 'error'; job.error = e.message; job.at = Date.now(); });
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/atem/take') { await take(body.hold); return json(res, 200, { ok: true }); }
+    if (p === '/api/atem/out') { out().catch((e) => log('out failed', e.message)); return json(res, 200, { ok: true }); }
+    if (p === '/api/atem/schedule') {
+      if (!/^\d{2}:\d{2}(:\d{2})?$/.test(body.at || '')) return json(res, 400, { error: 'الوقت مو صحيح' });
+      cues.push({ id: ++cueId, at: nextAt(body.at), hold: Math.max(0, Number(body.hold) || 0), repeat: Math.max(0, Number(body.repeat) || 0), left: Math.max(1, body.count | 0 || 1) });
+      cues.sort((a, b) => a.at - b.at);
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/atem/cues/clear') { cues = []; return json(res, 200, { ok: true }); }
+    return json(res, 404, { error: 'not found' });
+  } catch (e) {
+    log('error', p, e.message);
+    return json(res, 500, { error: e.message });
+  }
+});
+
+function openWindow() {
+  const url = `http://localhost:${PORT}`;
+  if (process.platform !== 'win32') return log('open', url);
+  // app-style window (no tabs) in Edge; falls back to the default browser
+  exec(`start "" msedge --app=${url} --window-size=1400,950`, (err) => { if (err) exec(`start "" ${url}`); });
+}
+
+server.on('error', (e) => {
+  if (e.code === 'EADDRINUSE') { log('already running — opening window'); openWindow(); setTimeout(() => process.exit(0), 500); }
+  else { console.error(e); process.exit(1); }
+});
+server.listen(PORT, '127.0.0.1', () => {
+  log(`Lower third app on http://localhost:${PORT}`);
+  if (!process.argv.includes('--no-open')) openWindow();
+  if (cfg.ip && !process.argv.includes('--no-atem')) connect(cfg.ip);
+});

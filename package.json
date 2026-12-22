@@ -1,0 +1,9 @@
+{
+  "name": "lowerthird-atem",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lower third maker with Blackmagic ATEM playout",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "dependencies": { "atem-connection": "3.11.1", "pngjs": "7.0.0" }
+}

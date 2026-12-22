@@ -1,0 +1,9 @@
+node_modules/
+exports/*
+!exports/.keep
+.cache/
+config.json
+log.txt
+debug-log.txt
+fonts/*
+!fonts/.keep
