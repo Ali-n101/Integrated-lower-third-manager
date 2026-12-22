@@ -10,6 +10,7 @@ const { exec, spawn } = require('child_process');
 const { Worker } = require('worker_threads');
 const { Atem, Enums, Util } = require('atem-connection');
 
+const { version: VERSION } = require('./package.json'); // the only place the version is written
 const PORT = 5155;
 const ROOT = __dirname;
 const PUB = path.join(ROOT, 'public');
@@ -429,7 +430,7 @@ const server = http.createServer(async (req, res) => {
       const k = dskIndex();
       const dsk = atem && atem.state && atem.state.video && atem.state.video.downstreamKeyers && atem.state.video.downstreamKeyers[k];
       return json(res, 200, {
-        conn: conn.state, error: conn.error, ...info(), clips: clipsReady(), job, phase: live.phase,
+        version: VERSION, conn: conn.state, error: conn.error, ...info(), clips: clipsReady(), job, phase: live.phase,
         onAir: !!(dsk && dsk.onAir), outAt: live.outAt, timer,
       });
     }
@@ -537,7 +538,7 @@ server.on('error', (e) => {
   else { console.error(e); process.exit(1); }
 });
 server.listen(PORT, '127.0.0.1', () => {
-  log(`Lower third app on http://localhost:${PORT}`);
+  log(`Lower third app v${VERSION} on http://localhost:${PORT}`);
   if (!process.argv.includes('--no-open')) openWindow();
   if (cfg.ip && !process.argv.includes('--no-atem')) connect(cfg.ip);
 });

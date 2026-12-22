@@ -24,12 +24,14 @@ button,input,select{font:inherit;color:inherit}
 header{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line);background:#191919}
 header .logo{width:30px;height:30px;border-radius:6px;background:#2a2112;border:1.5px solid var(--ac);display:grid;place-items:center;color:var(--ac);font-weight:700;font-size:13px;font-family:system-ui}
 header small{color:var(--mute);font-size:13px;display:block}
+#ver{font:600 12px/1 system-ui,sans-serif;color:var(--ac);border:1px solid #5a4316;border-radius:999px;padding:4px 9px;margin-right:10px;vertical-align:middle;display:inline-block;direction:ltr}
+#ver:empty{display:none}
 main{max-width:1240px;margin:0 auto;padding:16px;display:grid;gap:16px}
 @media(min-width:960px){main{grid-template-columns:minmax(0,1.7fr) minmax(0,1fr);align-items:start}.viewer{position:sticky;top:16px}}
 </style>
 <header>
   <div class="logo">LT</div>
-  <div><h1>صانع اللور ثيرد</h1><small>نفس تصميم مشروعك 4k_LTnew · Pre-comp 1</small></div>
+  <div><h1>صانع اللور ثيرد<span id="ver" title="رقم الإصدار"></span></h1><small>نفس تصميم مشروعك 4k_LTnew · Pre-comp 1</small></div>
   <button class="link" id="quit" hidden style="margin-inline-start:auto">قفل البرنامج</button>
 </header>
 
@@ -646,6 +648,7 @@ if(LOCAL){
     if(stopped)return;
     try{
       A=await fetch('/api/atem/status').then(r=>r.json());
+      $('ver').textContent=A.version?'v'+A.version:'';
       const ok=A.conn==='connected',air=!!A.onAir;
       $('aDot').className='dot'+(air?' air':ok?' ok':'');
       $('aStat').textContent=air?`على البرنامج (${A.phase==='out'?'يطلع':'ظاهر'})`:ok?`متصل: ${A.model||'ATEM'} · ${A.video?A.video.label:''}`:A.conn==='connecting'?'أحاول أتصل…':'مو متصل'+(A.error?' · '+A.error:'');

@@ -18,6 +18,11 @@
 
 التفاصيل في `README-AR.txt`.
 
+## الإصدارات
+كل نسخة جديدة لها رقم، ويظهر جنب اسم البرنامج فوق. التغييرات في كل إصدار مكتوبة في [`CHANGELOG.md`](CHANGELOG.md)، وكل إصدار له Tag على GitHub.
+
+الرقم مكتوب في `package.json` بس، والبرنامج يقرأه منه. مع كل تحديث: ارفع الرقم بأمر `npm version` (`minor` لميزة جديدة، `patch` لإصلاح)، وضيف سطر في `CHANGELOG.md`.
+
 ## الملفات
 - `server.js`: البرنامج المحلي (http://localhost:5155) والتحكم بالمكسر عن طريق [atem-connection](https://github.com/Sofie-Automation/sofie-atem-connection).
 - `public/index.html`: واجهة صانع اللور ثيرد.
