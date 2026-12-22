@@ -6,7 +6,7 @@ const http = require('http');
 const fs = require('fs');
 const fsp = fs.promises;
 const path = require('path');
-const { exec, spawn } = require('child_process');
+const { exec, execFile, spawn } = require('child_process');
 const { Worker } = require('worker_threads');
 require('./atem-retry-fix'); // uploads while ATEM Software Control is open
 const { Atem, Enums, Util } = require('atem-connection');
@@ -34,7 +34,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /* ------------------------------------------------------------------ ATEM */
 let atem = null;
 const conn = { state: 'disconnected', error: '' };
-const xfer = { at: 0, busyAt: 0, resends: 0, errors: {} }; // at = when the switcher last took a frame, busyAt = last said "retry"
+const xfer = { at: 0, turn: false, busyAt: 0, freeSince: 0, resends: 0, errors: {} }; // at = when the switcher last took a frame, busyAt = last said "retry", turn = it gave us the clip
 
 async function connect(ip) {
   if (atem) {
@@ -52,8 +52,10 @@ async function connect(ip) {
   a.on('disconnected', () => { if (atem === a) { conn.state = 'connecting'; log('ATEM disconnected, retrying'); } });
   a.on('error', (e) => { if (atem === a) conn.error = String(e && e.message || e); });
   // kept for the upload log: tells a network problem from a switcher problem
-  a.on('debug', (m) => { if (/^(Retransmit|Resending|Packet timed out)/.test(m)) xfer.resends++; });
-  a.on('receivedCommands', (cs) => { for (const c of cs) if (c.constructor.name === 'DataTransferErrorCommand') { const k = c.properties.errorCode; xfer.errors[k] = (xfer.errors[k] || 0) + 1; if (k === 1) xfer.busyAt = Date.now(); } });
+  a.on('info', (m) => { if (/^(Resending|Packet timed out)/.test(m)) xfer.resends++; });
+  a.on('receivedCommands', (cs) => { for (const c of cs)
+    if (c.constructor.name === 'DataTransferErrorCommand') { const k = c.properties.errorCode; xfer.errors[k] = (xfer.errors[k] || 0) + 1; if (k === 1) xfer.busyAt = Date.now(); }
+    else if (c.constructor.name === 'LockStateUpdateCommand' && c.properties.index === 1) xfer.freeSince = c.properties.locked ? 0 : Date.now(); });
   a.connect(ip).catch((e) => { if (atem === a) { conn.state = 'error'; conn.error = String(e && e.message || e); } });
 }
 
@@ -96,7 +98,7 @@ function clipsReady() {
 }
 
 /* ---------------------------------------------------------------- upload */
-const job = { state: 'idle', done: 0, total: 0, error: '', at: 0, secs: 0, attempt: 0, clip: 1 };
+const job = { state: 'idle', done: 0, total: 0, error: '', at: 0, secs: 0, attempt: 0, waitingSince: 0 };
 let pending = null; // {total, parts:[intro, pad, outro], w, h}
 
 // The switcher takes one frame at a time and needs over a second for each, so the next frames are prepared
@@ -135,6 +137,8 @@ function encoder(w, h) {
 }
 
 async function* clipFrames(n, w, h) {
+  // the first frame is only asked for once the switcher has locked the clip for us
+  xfer.turn = true; xfer.at = Date.now(); job.waitingSince = 0;
   const enc = encoder(w, h);
   const ready = [];
   let next = 0, prep = 0, asked = Date.now();
@@ -154,12 +158,15 @@ async function* clipFrames(n, w, h) {
 }
 
 const UPLOAD_TRIES = 5;
+const LOCK_WAIT = 15 * 60000;
 const xferNote = () => `resends ${xfer.resends}, switcher errors ${JSON.stringify(xfer.errors)}`; // error 1 = busy, retry
 
 // uploadClip() can wait forever when the switcher stops answering, so watch the frames as well:
 // a frame normally takes 1-2 seconds
 async function sendClip(total, w, h, tag) {
   const start = xfer.at = Date.now();
+  let first = 0, told = false;
+  xfer.turn = false;
   xfer.resends = 0; xfer.errors = {}; xfer.busyAt = 0;
   const sending = atem.uploadClip(0, clipFrames(total, w, h), tag);
   sending.catch(() => {}); // may still fail later, once the connection is replaced
@@ -167,16 +174,55 @@ async function sendClip(total, w, h, tag) {
   const stuck = new Promise((_, no) => {
     timer = setInterval(() => {
       const quiet = Date.now() - xfer.at;
+      if (!xfer.turn) {
+        // Another program (ATEM Software Control reading the clip) holds it. Reconnecting would only lose our place in the queue.
+        if (quiet > 3000 && !told) { told = true; job.waitingSince = start; log('clip 1 is in use by another program — waiting for our turn'); }
+        if (xfer.freeSince > start && Date.now() - xfer.freeSince > 10000) no(new Error('Clip 1 فضى بس المكسر ما عطانا الدور')); // our request got lost: ask again
+        if (quiet > LOCK_WAIT) no(new Error('Clip 1 محجوز من برنامج ثاني. سكّر ATEM Software Control في كل الأجهزة وجرّب مرة ثانية'));
+        return;
+      }
+      first = first || xfer.at;
       const busy = Date.now() - xfer.busyAt < 3000; // serving another program: be more patient
-      if (quiet > (busy ? 90000 : xfer.at === start ? 40000 : 12000)) no(new Error(`المكسر وقف عن الرد ${Math.round(quiet / 1000)} ثانية`));
+      if (quiet > (busy ? 90000 : xfer.at === first ? 40000 : 12000)) no(new Error(`المكسر وقف عن الرد ${Math.round(quiet / 1000)} ثانية`));
     }, 1000);
   });
-  try { await Promise.race([sending, stuck]); } finally { clearInterval(timer); }
+  try { await Promise.race([sending, stuck]); } finally { clearInterval(timer); job.waitingSince = 0; }
+}
+
+// ATEM Software Control on this computer reads every clip back after it changes and holds it meanwhile.
+// With the person's OK it is closed for the upload and opened again afterwards. The switcher itself keeps running.
+const APP_EXE = 'ATEM Software Control';
+let appToReopen = '';
+function switcherApp() {
+  if (process.platform !== 'win32') return Promise.resolve('');
+  return new Promise((ok) => execFile('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+    `(Get-Process -Name '${APP_EXE}' -ErrorAction SilentlyContinue | Select-Object -First 1).Path`],
+  { windowsHide: true, timeout: 15000 }, (e, out) => ok(String(out || '').trim())));
+}
+async function closeSwitcherApp() {
+  const exe = await switcherApp();
+  if (!exe) return;
+  log('closing', APP_EXE, 'for the upload');
+  // asks it to close, as its own X button does; never forced
+  await new Promise((ok) => execFile('taskkill.exe', ['/IM', APP_EXE + '.exe'], { windowsHide: true }, () => ok()));
+  appToReopen = exe;
+  for (let i = 0; i < 10; i++) { await sleep(1000); if (!await switcherApp()) return; }
+  appToReopen = '';
+  log(APP_EXE, 'did not close — uploading anyway');
+}
+function reopenSwitcherApp() {
+  if (!appToReopen) return;
+  const exe = appToReopen;
+  appToReopen = '';
+  log('opening', APP_EXE, 'again');
+  const c = spawn(exe, [], { cwd: path.dirname(exe), detached: true, stdio: 'ignore' });
+  c.on('error', (e) => log('could not open it:', e.message));
+  c.unref();
 }
 
 // The whole lower third goes in Clip 1 only (Clip 2 does not accept uploads on this switcher in UHD):
 // [intro][a few identical full frames][outro]. The player pauses on one of the full frames for the hold.
-async function upload(name) {
+async function upload(name, closeApp) {
   if (!pending) throw new Error('no frames');
   if (conn.state !== 'connected') throw new Error('المكسر مو متصل');
   if (live.phase !== 'idle') throw new Error('اللور ثيرد شغال على البرنامج، انتظر لين يطلع');
@@ -187,6 +233,7 @@ async function upload(name) {
   job.state = 'running'; job.done = 0; job.total = total; job.error = ''; job.attempt = 0;
   const t0 = Date.now();
   try {
+    if (closeApp) await closeSwitcherApp();
     await freePlayers();
     if (pool) {
       if (total > pool.capacity) throw new Error(`يحتاج ${total} فريم والمكسر يتسع ${pool.capacity}`);
@@ -216,7 +263,7 @@ async function upload(name) {
         break;
       } catch (e) {
         log(`attempt ${attempt} failed at frame ${job.done}: ${e && e.message || e} (${xferNote()})`);
-        if (attempt >= UPLOAD_TRIES) throw e;
+        if (attempt >= UPLOAD_TRIES) { await connect(cfg.ip); throw e; } // a new connection, so it can't carry on unnoticed
         // once a transfer hangs, the switcher stays stuck for this whole connection: start a new one
         log('reconnecting before the next attempt');
         await connect(cfg.ip);
@@ -233,7 +280,7 @@ async function upload(name) {
   } catch (e) {
     job.state = 'error'; job.error = String(e && e.message || e); job.at = Date.now();
     log('upload failed', job.error, `(${job.done}/${job.total} frames sent)`);
-  }
+  } finally { reopenSwitcherApp(); }
 }
 
 // A media player that still has one of our clips loaded can block writing that clip:
@@ -440,6 +487,7 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     // Every open window holds this stream, so we know when the last one is gone
+    if (p === '/api/switcher-app' && req.method === 'GET') return json(res, 200, { running: !!await switcherApp() });
     if (p === '/api/alive' && req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
       res.write(': ok\n\n');
@@ -496,7 +544,7 @@ const server = http.createServer(async (req, res) => {
     }
     if (p === '/api/atem/upload') {
       if (job.state === 'running') return json(res, 409, { error: 'فيه رفع شغال' });
-      upload(String(body.name || 'LT').slice(0, 40)).catch((e) => { job.state = 'error'; job.error = e.message; job.at = Date.now(); });
+      upload(String(body.name || 'LT').slice(0, 40), body.closeApp === true).catch((e) => { job.state = 'error'; job.error = e.message; job.at = Date.now(); });
       return json(res, 200, { ok: true });
     }
     if (p === '/api/atem/take') { await take(body.hold); if (timer) restartCountdown(Date.now()); return json(res, 200, { ok: true }); }
@@ -546,6 +594,7 @@ async function quit() {
   cancelAsk();
   timer = null;
   log('quit requested');
+  reopenSwitcherApp();
   setTimeout(() => process.exit(0), 20000); // never hang on the switcher
   await sleep(300);
   // never leave the lower third stuck on Program
