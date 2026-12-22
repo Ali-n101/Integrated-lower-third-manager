@@ -33,6 +33,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /* ------------------------------------------------------------------ ATEM */
 let atem = null;
 const conn = { state: 'disconnected', error: '' };
+const xfer = { at: 0, resends: 0, errors: {} }; // at = when the switcher last took a frame
 
 async function connect(ip) {
   if (atem) {
@@ -49,6 +50,9 @@ async function connect(ip) {
   a.on('connected', () => { if (atem === a) { conn.state = 'connected'; conn.error = ''; log('ATEM connected', ip, info().model); } });
   a.on('disconnected', () => { if (atem === a) { conn.state = 'connecting'; log('ATEM disconnected, retrying'); } });
   a.on('error', (e) => { if (atem === a) conn.error = String(e && e.message || e); });
+  // kept for the upload log: tells a network problem from a switcher problem
+  a.on('debug', (m) => { if (/^(Retransmit|Resending|Packet timed out)/.test(m)) xfer.resends++; });
+  a.on('receivedCommands', (cs) => { for (const c of cs) if (c.constructor.name === 'DataTransferErrorCommand') { const k = c.properties.errorCode; xfer.errors[k] = (xfer.errors[k] || 0) + 1; } });
   a.connect(ip).catch((e) => { if (atem === a) { conn.state = 'error'; conn.error = String(e && e.message || e); } });
 }
 
@@ -142,10 +146,30 @@ async function* clipFrames(n, w, h) {
       job.done = i + 1;
       if (i % 10 === 0 || i === n - 1) log(`  clip 1: frame ${i + 1}/${n}`);
       yield frame;
-      asked = Date.now(); // the switcher has taken that frame
+      xfer.at = asked = Date.now(); // the switcher has taken that frame
     }
     log(`  waited ${(prep / 1000).toFixed(1)}s for frames, ${((Date.now() - t0 - prep) / 1000).toFixed(1)}s for the switcher`);
   } finally { enc.close(); }
+}
+
+const UPLOAD_TRIES = 5;
+const xferNote = () => `resends ${xfer.resends}, switcher errors ${JSON.stringify(xfer.errors)}`;
+
+// uploadClip() can wait forever when the switcher stops answering, so watch the frames as well:
+// a frame normally takes 1-2 seconds
+async function sendClip(total, w, h, tag) {
+  const start = xfer.at = Date.now();
+  xfer.resends = 0; xfer.errors = {};
+  const sending = atem.uploadClip(0, clipFrames(total, w, h), tag);
+  sending.catch(() => {}); // may still fail later, once the connection is replaced
+  let timer;
+  const stuck = new Promise((_, no) => {
+    timer = setInterval(() => {
+      const quiet = Date.now() - xfer.at;
+      if (quiet > (xfer.at === start ? 40000 : 12000)) no(new Error(`المكسر وقف عن الرد ${Math.round(quiet / 1000)} ثانية`));
+    }, 1000);
+  });
+  try { await Promise.race([sending, stuck]); } finally { clearInterval(timer); }
 }
 
 // The whole lower third goes in Clip 1 only (Clip 2 does not accept uploads on this switcher in UHD):
@@ -185,12 +209,17 @@ async function upload(name) {
       job.attempt = attempt; job.done = 0;
       log(`uploading clip 1 (${total} frames: ${parts.join(' + ')}), attempt ${attempt}`);
       try {
-        await atem.uploadClip(0, clipFrames(total, w, h), tag);
+        await sendClip(total, w, h, tag);
+        log(`  ${xferNote()}`);
         break;
       } catch (e) {
-        log(`attempt ${attempt} failed at frame ${job.done}: ${e && e.message || e}`);
-        if (attempt >= 3) throw e;
-        for (let i = 0; i < 40 && conn.state !== 'connected'; i++) await sleep(500);
+        log(`attempt ${attempt} failed at frame ${job.done}: ${e && e.message || e} (${xferNote()})`);
+        if (attempt >= UPLOAD_TRIES) throw e;
+        // once a transfer hangs, the switcher stays stuck for this whole connection: start a new one
+        log('reconnecting before the next attempt');
+        await connect(cfg.ip);
+        for (let i = 0; i < 60 && conn.state !== 'connected'; i++) await sleep(500);
+        if (conn.state !== 'connected') throw new Error('انقطع الاتصال بالمكسر');
         await sleep(4000);
       }
     }
