@@ -9,6 +9,7 @@ const path = require('path');
 const { exec, execFile, spawn } = require('child_process');
 const { Worker } = require('worker_threads');
 require('./atem-retry-fix'); // uploads while ATEM Software Control is open
+const { holdClip, releaseClip } = require('./clip-hold');
 const { Atem, Enums, Util } = require('atem-connection');
 
 const { version: VERSION } = require('./package.json'); // the only place the version is written
@@ -24,7 +25,7 @@ const DIR = {
 for (const d of Object.values(DIR)) fs.mkdirSync(d, { recursive: true });
 
 const CFG_FILE = path.join(ROOT, 'config.json');
-let cfg = { ip: '192.168.10.240', dsk: 1, mp: 1, clips: null };
+let cfg = { ip: '192.168.10.240', dsk: 1, mp: 1, keepClip: true, clips: null };
 try { Object.assign(cfg, JSON.parse(fs.readFileSync(CFG_FILE, 'utf8'))); } catch (e) { /* first run */ }
 const saveCfg = () => fsp.writeFile(CFG_FILE, JSON.stringify(cfg, null, 2)).catch(() => {});
 
@@ -34,13 +35,14 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 /* ------------------------------------------------------------------ ATEM */
 let atem = null;
 const conn = { state: 'disconnected', error: '' };
-const xfer = { at: 0, turn: false, busyAt: 0, freeSince: 0, resends: 0, errors: {} }; // at = when the switcher last took a frame, busyAt = last said "retry", turn = it gave us the clip
+const xfer = { at: 0, preparing: false, turn: false, busyAt: 0, freeSince: 0, resends: 0, errors: {} }; // at = when the switcher last took a frame, busyAt = last said "retry", turn = it gave us the clip
 
 async function connect(ip) {
   if (atem) {
     const old = atem;
     atem = null;
     old.removeAllListeners();
+    await letGo(old);
     await old.disconnect().catch(() => {});
     await old.destroy().catch(() => {});
   }
@@ -48,7 +50,7 @@ async function connect(ip) {
   atem = a;
   conn.state = 'connecting';
   conn.error = '';
-  a.on('connected', () => { if (atem === a) { conn.state = 'connected'; conn.error = ''; log('ATEM connected', ip, info().model); } });
+  a.on('connected', () => { if (atem === a) { conn.state = 'connected'; conn.error = ''; log('ATEM connected', ip, info().model); if (cfg.keepClip) hold(a); } });
   a.on('disconnected', () => { if (atem === a) { conn.state = 'connecting'; log('ATEM disconnected, retrying'); } });
   a.on('error', (e) => { if (atem === a) conn.error = String(e && e.message || e); });
   // kept for the upload log: tells a network problem from a switcher problem
@@ -57,6 +59,17 @@ async function connect(ip) {
     if (c.constructor.name === 'DataTransferErrorCommand') { const k = c.properties.errorCode; xfer.errors[k] = (xfer.errors[k] || 0) + 1; if (k === 1) xfer.busyAt = Date.now(); }
     else if (c.constructor.name === 'LockStateUpdateCommand' && c.properties.index === 1) xfer.freeSince = c.properties.locked ? 0 : Date.now(); });
   a.connect(ip).catch((e) => { if (atem === a) { conn.state = 'error'; conn.error = String(e && e.message || e); } });
+}
+
+// Clip 1 stays ours while connected, so ATEM Software Control can stay open (see clip-hold.js)
+function hold(a) {
+  const t0 = Date.now();
+  try { holdClip(a).then(() => log(`clip 1 reserved${Date.now() - t0 > 3000 ? ` after ${Math.round((Date.now() - t0) / 1000)}s` : ''}`), () => {}); }
+  catch (e) { log('could not reserve clip 1:', e.message); }
+}
+async function letGo(a) {
+  try { releaseClip(a); } catch (e) { return; }
+  await sleep(150); // let the message out before the connection closes
 }
 
 function fpsOf(modeName) {
@@ -98,8 +111,18 @@ function clipsReady() {
 }
 
 /* ---------------------------------------------------------------- upload */
-const job = { state: 'idle', done: 0, total: 0, error: '', at: 0, secs: 0, attempt: 0, waitingSince: 0 };
-let pending = null; // {total, parts:[intro, pad, outro], w, h}
+const job = { state: 'idle', done: 0, total: 0, error: '', at: 0, secs: 0, attempt: 0, waitingSince: 0, waitAir: false, firstAt: 0 };
+let pending = null; // {total, parts:[intro, pad, outro], w, h, got: frames received so far, last: when}
+
+// The page sends the frames while the upload is already running
+async function frameArrived(p, i) {
+  while (!p.got.has(i)) {
+    if (p !== pending) throw new Error('بدأ رفع ثاني');
+    if (Date.now() - p.last > 30000) throw Object.assign(new Error('وقف تجهيز الفريمات. خل النافذة مفتوحة لين يخلص الرفع'), { final: true });
+    await sleep(50);
+  }
+  return path.join(DIR.cache, `c0_${i}.png`);
+}
 
 // The switcher takes one frame at a time and needs over a second for each, so the next frames are prepared
 // meanwhile in the background. Two workers keep up easily and leave the CPU free for OBS etc.
@@ -139,14 +162,17 @@ function encoder(w, h) {
 async function* clipFrames(n, w, h) {
   // the first frame is only asked for once the switcher has locked the clip for us
   xfer.turn = true; xfer.at = Date.now(); job.waitingSince = 0;
-  const enc = encoder(w, h);
+  const enc = encoder(w, h), from = pending;
   const ready = [];
   let next = 0, prep = 0, asked = Date.now();
   const t0 = asked;
   try {
     for (let i = 0; i < n; i++) {
-      while (next < n && next < i + AHEAD) { ready.push(enc.encode(next, path.join(DIR.cache, `c0_${next}.png`))); next++; }
+      while (next < n && next < i + AHEAD) { const id = next++, r = frameArrived(from, id).then((file) => enc.encode(id, file)); r.catch(() => {}); ready.push(r); }
+      xfer.preparing = true;
       const frame = await ready.shift();
+      xfer.preparing = false; xfer.at = Date.now();
+      if (!i) job.firstAt = xfer.at;
       prep += Date.now() - asked;
       job.done = i + 1;
       if (i % 10 === 0 || i === n - 1) log(`  clip 1: frame ${i + 1}/${n}`);
@@ -154,7 +180,7 @@ async function* clipFrames(n, w, h) {
       xfer.at = asked = Date.now(); // the switcher has taken that frame
     }
     log(`  waited ${(prep / 1000).toFixed(1)}s for frames, ${((Date.now() - t0 - prep) / 1000).toFixed(1)}s for the switcher`);
-  } finally { enc.close(); }
+  } finally { xfer.preparing = false; enc.close(); }
 }
 
 const UPLOAD_TRIES = 5;
@@ -166,7 +192,7 @@ const xferNote = () => `resends ${xfer.resends}, switcher errors ${JSON.stringif
 async function sendClip(total, w, h, tag) {
   const start = xfer.at = Date.now();
   let first = 0, told = false;
-  xfer.turn = false;
+  xfer.turn = xfer.preparing = false;
   xfer.resends = 0; xfer.errors = {}; xfer.busyAt = 0;
   const sending = atem.uploadClip(0, clipFrames(total, w, h), tag);
   sending.catch(() => {}); // may still fail later, once the connection is replaced
@@ -181,6 +207,7 @@ async function sendClip(total, w, h, tag) {
         if (quiet > LOCK_WAIT) no(new Error('Clip 1 محجوز من برنامج ثاني. سكّر ATEM Software Control في كل الأجهزة وجرّب مرة ثانية'));
         return;
       }
+      if (xfer.preparing) return; // waiting for us, not for the switcher
       first = first || xfer.at;
       const busy = Date.now() - xfer.busyAt < 3000; // serving another program: be more patient
       if (quiet > (busy ? 90000 : xfer.at === first ? 40000 : 12000)) no(new Error(`المكسر وقف عن الرد ${Math.round(quiet / 1000)} ثانية`));
@@ -189,8 +216,8 @@ async function sendClip(total, w, h, tag) {
   try { await Promise.race([sending, stuck]); } finally { clearInterval(timer); job.waitingSince = 0; }
 }
 
-// ATEM Software Control on this computer reads every clip back after it changes and holds it meanwhile.
-// With the person's OK it is closed for the upload and opened again afterwards. The switcher itself keeps running.
+// Only if Clip 1 is held by ATEM Software Control on this computer when an upload starts, and the person asks for it:
+// close it, and open it again after the upload. The switcher itself keeps running.
 const APP_EXE = 'ATEM Software Control';
 let appToReopen = '';
 function switcherApp() {
@@ -222,18 +249,23 @@ function reopenSwitcherApp() {
 
 // The whole lower third goes in Clip 1 only (Clip 2 does not accept uploads on this switcher in UHD):
 // [intro][a few identical full frames][outro]. The player pauses on one of the full frames for the hold.
-async function upload(name, closeApp) {
+async function upload(name) {
   if (!pending) throw new Error('no frames');
   if (conn.state !== 'connected') throw new Error('المكسر مو متصل');
-  if (live.phase !== 'idle') throw new Error('اللور ثيرد شغال على البرنامج، انتظر لين يطلع');
   const { total, parts, w, h } = pending;
   const inf = info();
   if (inf.video && (inf.video.width !== w || inf.video.height !== h)) throw new Error('فورمات المكسر تغيّر، ارفع من جديد');
   const pool = inf.pool;
-  job.state = 'running'; job.done = 0; job.total = total; job.error = ''; job.attempt = 0;
-  const t0 = Date.now();
+  job.state = 'running'; job.done = 0; job.total = total; job.error = ''; job.attempt = 0; job.firstAt = 0;
+  let t0 = Date.now();
   try {
-    if (closeApp) await closeSwitcherApp();
+    if (live.phase !== 'idle') {
+      log('upload waits for the lower third to go off air');
+      job.waitAir = true;
+      while (live.phase !== 'idle') { pending.last = Math.max(pending.last, Date.now() - 20000); await sleep(200); }
+      job.waitAir = false;
+      t0 = Date.now();
+    }
     await freePlayers();
     if (pool) {
       if (total > pool.capacity) throw new Error(`يحتاج ${total} فريم والمكسر يتسع ${pool.capacity}`);
@@ -263,7 +295,7 @@ async function upload(name, closeApp) {
         break;
       } catch (e) {
         log(`attempt ${attempt} failed at frame ${job.done}: ${e && e.message || e} (${xferNote()})`);
-        if (attempt >= UPLOAD_TRIES) { await connect(cfg.ip); throw e; } // a new connection, so it can't carry on unnoticed
+        if (attempt >= UPLOAD_TRIES || (e && e.final)) { await connect(cfg.ip); throw e; } // a new connection, so it can't carry on unnoticed
         // once a transfer hangs, the switcher stays stuck for this whole connection: start a new one
         log('reconnecting before the next attempt');
         await connect(cfg.ip);
@@ -280,7 +312,7 @@ async function upload(name, closeApp) {
   } catch (e) {
     job.state = 'error'; job.error = String(e && e.message || e); job.at = Date.now();
     log('upload failed', job.error, `(${job.done}/${job.total} frames sent)`);
-  } finally { reopenSwitcherApp(); }
+  } finally { job.waitAir = false; reopenSwitcherApp(); }
 }
 
 // A media player that still has one of our clips loaded can block writing that clip:
@@ -326,6 +358,7 @@ async function take(holdSec) {
   const c = clipsReady();
   if (!c || !c.ready) throw new Error('ارفع اللور ثيرد للمكسر أول');
   if (live.phase !== 'idle') throw new Error('اللور ثيرد شغال أصلاً');
+  if (job.state === 'running') throw new Error('فيه رفع للمكسر، انتظر لين يخلص');
   const mp = mpIndex(), k = dskIndex();
   live.phase = 'in';
   try {
@@ -487,7 +520,6 @@ const server = http.createServer(async (req, res) => {
       return;
     }
     // Every open window holds this stream, so we know when the last one is gone
-    if (p === '/api/switcher-app' && req.method === 'GET') return json(res, 200, { running: !!await switcherApp() });
     if (p === '/api/alive' && req.method === 'GET') {
       res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-store' });
       res.write(': ok\n\n');
@@ -510,13 +542,15 @@ const server = http.createServer(async (req, res) => {
       const dsk = atem && atem.state && atem.state.video && atem.state.video.downstreamKeyers && atem.state.video.downstreamKeyers[k];
       return json(res, 200, {
         version: VERSION, conn: conn.state, error: conn.error, ...info(), clips: clipsReady(), job, phase: live.phase,
-        onAir: !!(dsk && dsk.onAir), outAt: live.outAt, timer,
+        onAir: !!(dsk && dsk.onAir), outAt: live.outAt, timer, keepClip: cfg.keepClip,
       });
     }
     if (req.method !== 'POST' && p.startsWith('/api/atem/')) return json(res, 405, { error: 'POST only' });
     if (p === '/api/atem/frame') {
       const ci = q('clip') === '1' ? 1 : 0, i = Math.max(0, parseInt(q('i'), 10) || 0);
-      await fsp.writeFile(path.join(DIR.cache, `c${ci}_${i}.png`), await readBody(req));
+      const file = path.join(DIR.cache, `c${ci}_${i}.png`), to = pending;
+      await fsp.writeFile(file, await readBody(req));
+      if (to && !ci) { to.got.add(i); to.last = Date.now(); }
       return json(res, 200, { ok: true });
     }
     const body = p.startsWith('/api/atem/') ? JSON.parse((await readBody(req, 1e6)).toString() || '{}') : {};
@@ -536,15 +570,28 @@ const server = http.createServer(async (req, res) => {
       return json(res, 200, { ok: true });
     }
     if (p === '/api/atem/begin') {
+      if (job.state === 'running') return json(res, 409, { error: 'فيه رفع شغال' });
       const parts = (body.parts || []).map((x) => Math.max(0, x | 0));
       if (parts.length !== 3 || !parts[0] || !parts[2]) return json(res, 400, { error: 'bad plan' });
       for (const f of fs.readdirSync(DIR.cache)) fs.unlinkSync(path.join(DIR.cache, f));
-      pending = { total: parts[0] + parts[1] + parts[2], parts, w: body.w | 0, h: body.h | 0 };
+      pending = { total: parts[0] + parts[1] + parts[2], parts, w: body.w | 0, h: body.h | 0, got: new Set(), last: Date.now() };
       return json(res, 200, { ok: true });
     }
     if (p === '/api/atem/upload') {
       if (job.state === 'running') return json(res, 409, { error: 'فيه رفع شغال' });
-      upload(String(body.name || 'LT').slice(0, 40), body.closeApp === true).catch((e) => { job.state = 'error'; job.error = e.message; job.at = Date.now(); });
+      upload(String(body.name || 'LT').slice(0, 40)).catch((e) => { job.state = 'error'; job.error = e.message; job.at = Date.now(); });
+      return json(res, 200, { ok: true });
+    }
+    if (p === '/api/atem/free-clip') { // close ATEM Software Control because it holds the clip we are waiting for
+      if (!job.waitingSince) return json(res, 200, { running: true });
+      const running = !!await switcherApp();
+      if (running) closeSwitcherApp().then(() => { if (job.state !== 'running') reopenSwitcherApp(); });
+      return json(res, 200, { running });
+    }
+    if (p === '/api/atem/keep-clip') {
+      cfg.keepClip = body.on !== false;
+      saveCfg();
+      if (atem && conn.state === 'connected') { if (cfg.keepClip) hold(atem); else { releaseClip(atem); log('clip 1 released'); } }
       return json(res, 200, { ok: true });
     }
     if (p === '/api/atem/take') { await take(body.hold); if (timer) restartCountdown(Date.now()); return json(res, 200, { ok: true }); }
@@ -602,7 +649,7 @@ async function quit() {
     await out().catch((e) => log('out failed', e.message));
     while (live.phase !== 'idle' && conn.state === 'connected') await sleep(100);
   }
-  if (atem) await atem.disconnect().catch(() => {});
+  if (atem) { await letGo(atem); await atem.disconnect().catch(() => {}); }
   process.exit(0);
 }
 

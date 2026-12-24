@@ -213,24 +213,18 @@ input[type=file]{display:none}
     <div class="astat" id="aPool"></div>
     <button class="btn main" id="aUp" disabled>ارفع اللور ثيرد للمكسر</button>
     <div class="prog"><i id="aProg"></i></div>
-    <div class="astat" id="aUpSt"></div>
+    <div class="astat" id="aUpSt" role="status"></div>
+    <button class="btn" id="aFree" hidden>سكّر ATEM Software Control وابدأ</button>
     <div class="row">
       <button class="btn air" id="aTake" disabled>شغّل على البرنامج</button>
       <button class="btn" id="aOut" disabled>طلّعه الحين</button>
     </div>
     <p class="note" id="aHoldN"></p>
+    <label class="tog"><input type="checkbox" id="aKeep" checked> احجز Clip 1 لهذا البرنامج طول ما هو مفتوح</label>
     <p class="note">البرنامج يحط اللور ثيرد كامل في Clip 1 بس، ويحط الميديا بلاير على الكيير اللي تختاره بوضع Pre Multiplied. الخروج يشتغل لحاله بعد مدة الثبات، أو لما تضغط «طلّعه الحين».</p>
   </section>
 </div>
 </main>
-
-<dialog id="askApp">
-  <h2>ATEM Software Control مفتوح</h2>
-  <p>وهو مفتوح يحجز Clip 1 أحياناً، فالرفع يتأخر لين يخلّصه.</p>
-  <p>أسكّره لك وقت الرفع (حوالي 3 دقايق) وأفتحه بعدها لحاله؟ المكسر يكمّل شغله عادي، بس ما تقدر تتحكم فيه من ذاك البرنامج لين يخلص الرفع.</p>
-  <div class="row"><button class="btn main" id="appClose" autofocus>سكّره وارفع</button><button class="btn" id="appKeep">ارفع وهو مفتوح</button></div>
-  <button class="link" id="appNo" style="margin-top:12px">إلغاء</button>
-</dialog>
 
 <dialog id="ask">
   <h2>متأكد تبغى تقفل البرنامج؟</h2>
@@ -603,30 +597,32 @@ if(LOCAL){
     const times=[...[...Array(n1)].map((_,i)=>.42+i/fps),...Array(pad).fill(3.6),...[...Array(n2)].map((_,i)=>4.37+i/fps)];
     return{times,parts:[n1,pad,n2]};
   }
-  // resolves to true = close it, false = leave it open (or not open at all), null = cancelled
-  const askApp=async()=>{
-    if(!(await fetch('/api/switcher-app').then(r=>r.json()).catch(()=>({}))).running)return false;
-    return new Promise(ok=>{const d=$('askApp');let v=null;$('appClose').onclick=()=>{v=true;d.close()};$('appKeep').onclick=()=>{v=false;d.close()};$('appNo').onclick=()=>d.close();d.onclose=()=>ok(v);d.showModal()});
-  };
   $('aUp').onclick=async()=>{
     const v=A.video;if(!v){aMsg('اتصل بالمكسر أول.');return}
     const cap=A.pool&&A.pool.capacity,plan=framePlan(v.fps,cap),need=plan.times.length;
     if(cap&&need>cap){aMsg(`اللور ثيرد يحتاج ${need} فريم والمكسر يتسع ${A.pool.capacity} بس على هالفورمات.`);return}
-    aMsg('');const closeApp=await askApp();if(closeApp===null)return;
+    aMsg('');
     $('aUp').disabled=true;await fontsReady();
     try{
       await api('begin',{parts:plan.parts,w:v.width,h:v.height});
+      // the switcher is the slow part, so it starts at once and the frames follow while it works
+      await api('upload',{name:S.name.trim().slice(0,40)||'LT'});await refresh();
       const c=mkCanvas(v.width,v.height),x=c.getContext('2d');
-      for(let i=0;i<need;i++){
+      for(let i=0;i<need&&A.job.state==='running';i++){
         render(x,v.width,v.height,plan.times[i],'none',true);
         const r=await fetch(`/api/atem/frame?clip=0&i=${i}`,{method:'POST',body:await toBlob(c)});
         if(!r.ok)throw new Error(await r.text());
-        $('aProg').style.width=((i+1)/need*50)+'%';aMsg(`أجهّز الفريمات ${i+1} من ${need}`);
       }
-      await api('upload',{name:S.name.trim().slice(0,40)||'LT',closeApp});
     }catch(e){aMsg('ما قدرت أرفع: '+e.message)}
-    $('aUp').disabled=false;
   };
+  $('aFree').onclick=async()=>{$('aFree').disabled=true;const r=await api('free-clip').catch(()=>({}));if(r&&r.running===false)freeNote='ATEM Software Control مو مفتوح على هالجهاز. شوفه في الأجهزة الثانية.';setTimeout(()=>{$('aFree').disabled=false},8000)};
+  $('aKeep').onchange=()=>api('keep-clip',{on:$('aKeep').checked}).then(refresh,e=>aMsg(e.message));
+  let freeNote='';
+  function upMsg(j){
+    if(j.waitAir)return'اللور ثيرد على الهواء. أول ما يطلع أبدأ الرفع لحالي.';
+    if(j.waitingSince)return freeNote||`Clip 1 مشغول مع برنامج ثاني. أنتظر دوري من ${sec((Date.now()-j.waitingSince)/1000)} وأبدأ لحالي.`;
+    const n=j.done-1,each=n>3?(Date.now()-j.firstAt)/n:1000,left=(j.total-Math.max(0,n))*each;
+    return`أرفع للمكسر ${j.done} من ${j.total} · باقي تقريباً ${clock(left)}${j.attempt>1?` (محاولة ${j.attempt})`:''}`}
   $('aTake').onclick=()=>{keepA();api('take',{hold:AS.hold}).catch(e=>aMsg(e.message))};
   $('aOut').onclick=()=>api('out').catch(e=>aMsg(e.message));
   $('tGo').onclick=()=>{keepA();if(A.timer){tErr='';api('timer',{on:false}).then(refresh,e=>{tErr=e.message})}else setTimer()};
@@ -668,9 +664,11 @@ if(LOCAL){
       $('aStat').textContent=air?`على البرنامج (${A.phase==='out'?'يطلع':'ظاهر'})`:ok?`متصل: ${A.model||'ATEM'} · ${A.video?A.video.label:''}`:A.conn==='connecting'?'أحاول أتصل…':'مو متصل'+(A.error?' · '+A.error:'');
       const up=A.clips;$('aPool').textContent=ok?(up&&up.ready?`في المكسر: «${up.name}» (${up.total} فريم)`:'ما فيه لور ثيرد مرفوع في المكسر'):'';
       $('aUp').disabled=!ok||A.job.state==='running';
-      $('aTake').disabled=!ok||!(up&&up.ready)||A.phase!=='idle';
+      $('aTake').disabled=!ok||!(up&&up.ready)||A.phase!=='idle'||A.job.state==='running';
       $('aOut').disabled=!ok||A.phase==='idle'||A.phase==='out';
-      if(A.job.state==='running'){$('aProg').style.width=(50+A.job.done/Math.max(1,A.job.total)*50)+'%';aMsg(A.job.waitingSince?`Clip 1 محجوز لبرنامج ثاني، أنتظر الدور… ${sec((Date.now()-A.job.waitingSince)/1000)} (لو سكّرت ATEM Software Control يبدأ أسرع)`:`أرفع للمكسر ${A.job.done} من ${A.job.total}…${A.job.attempt>1?` (محاولة ${A.job.attempt})`:''}`)}
+      $('aFree').hidden=!(A.job.state==='running'&&A.job.waitingSince);if($('aFree').hidden)freeNote='';
+      if(document.activeElement!==$('aKeep'))$('aKeep').checked=A.keepClip!==false;
+      if(A.job.state==='running'){$('aProg').style.width=A.job.done/Math.max(1,A.job.total)*100+'%';aMsg(upMsg(A.job))}
       else if(A.job.state==='done'&&A.job.at!==poll.lastDone){poll.lastDone=A.job.at;$('aProg').style.width='100%';aMsg(`انرفع ✓ خلال ${sec(A.job.secs)}`)}
       else if(A.job.state==='error'&&A.job.at!==poll.lastErr){poll.lastErr=A.job.at;aMsg('ما قدرت أرفع: '+A.job.error)}
       drawTimer();
